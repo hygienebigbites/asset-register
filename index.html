@@ -480,6 +480,8 @@
     }
     @media (max-width: 390px) { .tab { font-size: 12px; } .tab .pill { margin-left: 1px; padding: 1px 4px; font-size: 10px; } }
     .cam-type { display: block; margin: 10px auto 0; background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.6); color: #fff; border-radius: 999px; padding: 10px 18px; font-size: 14px; font-weight: bold; cursor: pointer; }
+    .cam-frame.scan { inset: 12% 4%; }
+    .cam-frame.scan::after { display: none; }
 
   </style>
 
@@ -1037,7 +1039,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-28.4';
+var APP_VERSION = '2026-12-28.5';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -2734,10 +2736,11 @@ function openCamera(mode, title) {
     var big = mode === 'scan';
     navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: big ? (navigator.deviceMemory && navigator.deviceMemory < 4 ? 1920 : 2560) : 1280 }, height: { ideal: big ? (navigator.deviceMemory && navigator.deviceMemory < 4 ? 1080 : 1440) : 960 } }
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: big ? 1920 : 1280 }, height: { ideal: big ? 1080 : 960 } }
     }).then(function (st) {
       if (!CAM.resolve) { st.getTracks().forEach(function (t) { t.stop(); }); return; }
       CAM.stream = st;
+      if (mode === 'scan') useMainLens(st);
       var v = $('camVideo');
       v.srcObject = st;
       v.play().catch(function () {});
@@ -2748,6 +2751,26 @@ function openCamera(mode, title) {
       toast('Camera not allowed here – opening the phone camera');
       closeCamera('fallback');
     });
+  });
+}
+
+/* Android names its lenses "camera2 0, facing back", "camera2 2, facing back"…: 0 is the main one, which focuses best */
+function useMainLens(st) {
+  var t = st.getVideoTracks()[0], m = /camera2? (\d+), facing back/.exec((t && t.label) || '');
+  if (!m || m[1] === '0' || !navigator.mediaDevices.enumerateDevices) return;
+  navigator.mediaDevices.enumerateDevices().then(function (l) {
+    var main = l.filter(function (d) { return d.kind === 'videoinput' && /camera2? 0, facing back/.test(d.label); })[0];
+    if (!main || CAM.stream !== st) return;
+    t.stop();                                                      // two lenses cannot be open together
+    return navigator.mediaDevices.getUserMedia({ audio: false, video: { deviceId: { exact: main.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } } }).then(function (s2) {
+      if (CAM.stream !== st) { s2.getTracks().forEach(function (x) { x.stop(); }); return; }
+      CAM.stream = s2; $('camVideo').srcObject = s2; $('camVideo').play().catch(function () {}); tuneCamera(s2);
+    });
+  }).catch(function () {
+    if (CAM.stream !== st || !CAM.resolve) return;
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } }).then(function (s3) {
+      CAM.stream = s3; $('camVideo').srcObject = s3; $('camVideo').play().catch(function () {});
+    }).catch(function () { closeCamera('fallback'); });
   });
 }
 
@@ -2968,11 +2991,34 @@ function c128Templates() {
   return C128T;
 }
 
-/* brightness along the bars, sharpened by "amt" over ±R pixels, dark = high */
-function barProfile(d, w, h, y0, rows, R, amt) {
-  var p = new Float32Array(w), q = new Float32Array(w), x, y;
-  for (y = y0; y < y0 + rows; y++) for (x = 0; x < w; x++) p[x] -= d[(y * w + x) * 4 + 1] / rows;
-  var run = 0, n = 0;
+/* similarity −1…1 of samples m with a pattern; brightness and contrast do not matter */
+function likeness(m, t, L) {
+  var a = 0, b = 0, k; for (k = 0; k < L; k++) { a += m[k]; b += t[k]; } a /= L; b /= L;
+  var x = 0, y = 0, z = 0; for (k = 0; k < L; k++) { var p = m[k] - a, q = t[k] - b; x += p * q; y += p * p; z += q * q; }
+  return y < 1 ? 0 : x / Math.sqrt(y * z);
+}
+var C128N = null;                                                 // patterns with mean 0 and length 1 (fast compare)
+function c128Norm() {
+  if (!C128N) {
+    C128N = new Float32Array(103 * 11);
+    c128Templates().slice(0, 103).forEach(function (t, c) {
+      var a = 0, z = 0, k; for (k = 0; k < 11; k++) a += t[k]; a /= 11;
+      for (k = 0; k < 11; k++) z += (t[k] - a) * (t[k] - a); z = Math.sqrt(z);
+      for (k = 0; k < 11; k++) C128N[c * 11 + k] = (t[k] - a) / z;
+    });
+  }
+  return C128N;
+}
+
+/* average brightness (dark = high) of one band of rows */
+function bandLine(d, w, y0, rows, dir) {
+  var p = new Float32Array(w), x, y;
+  for (y = y0; y < y0 + rows; y++) for (x = 0; x < w; x++) p[dir ? w - 1 - x : x] -= d[(y * w + x) * 4 + 1] / rows;
+  return p;
+}
+/* sharpen by "amt" over ±R pixels; returns running totals so that any average is one subtraction */
+function sharpen(p, R, amt) {
+  var w = p.length, q = new Float32Array(w), run = 0, n = 0, x;
   for (x = 0; x < R; x++) { run += p[x]; n++; }
   for (x = 0; x < w; x++) {
     if (x + R < w) { run += p[x + R]; n++; }
@@ -2982,54 +3028,110 @@ function barProfile(d, w, h, y0, rows, R, amt) {
   return q;
 }
 
-/* similarity −1…1 of 11 (or 13) samples with a pattern; brightness and contrast do not matter */
-function likeness(m, t, L) {
-  var a = 0, b = 0, k; for (k = 0; k < L; k++) { a += m[k]; b += t[k]; } a /= L; b /= L;
-  var x = 0, y = 0, z = 0; for (k = 0; k < L; k++) { var p = m[k] - a, q = t[k] - b; x += p * q; y += p * p; z += q * q; }
-  return y < 1 ? 0 : x / Math.sqrt(y * z);
+/* Read all characters between the two ends of the barcode → score of all values per character.
+   back = false: from the start bars; back = true: from the stop bars towards the start
+   (one end is often lost in a reflection, the other end is then still good). */
+var OK_LEN = { 16: 1, 18: 1, 19: 1 };                              // MW-BSK01BLR-001 · MW-BSK01BLR19-001 · DP-BSK01.BLR19-001 (+ check)
+var STOP13 = [1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, 1];
+var C128B = null;                                                 // the same patterns, mirrored
+function mirrored() {
+  if (!C128B) {
+    var N = c128Norm(), B = new Float32Array(N.length), c, k;
+    for (c = 0; c < 103; c++) for (k = 0; k < 11; k++) B[c * 11 + k] = N[c * 11 + 10 - k];
+    C128B = { N: B, T: c128Templates().map(function (t) { return t.slice().reverse(); }), S: STOP13.slice().reverse() };
+  }
+  return C128B;
 }
-
-/* follow the characters from the start pattern to the stop pattern → score of all values per character */
-function track128(v) {
-  var w = v.length, x, i, k, T = c128Templates(), STOP = [1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, 1], m = new Float32Array(13);
+function edges128(v) {
+  var w = v.length, x, g, ag, mx = 0, E = { w: w, G: new Float32Array(w), P: new Float64Array(w + 1), up: [], gap: [] }, G = E.G, last = -99;
+  for (x = 0; x < w; x++) E.P[x + 1] = E.P[x] + v[x];
+  for (x = 1; x < w - 1; x++) { G[x] = v[x + 1] - v[x - 1]; if (G[x] > mx) mx = G[x]; }
+  var thr = Math.max(7, mx * 0.12);
+  for (x = 2; x < w - 2; x++) {
+    g = G[x]; ag = Math.abs(g);
+    if (ag < thr || !(g > 0 ? g >= G[x - 1] && g > G[x + 1] : g <= G[x - 1] && g < G[x + 1])) continue;
+    if (g > 0) { E.up.push(x); E.gap.push(x - last); }
+    if (ag >= mx * 0.32) last = x;                                // only a real bar edge ends the white margin
+  }
+  return E;
+}
+function track128(v, back, hintU) {
+  var E = edges128(v), w = E.w, G = E.G, P = E.P, up = E.up, gap = E.gap, i, k, m = new Float32Array(13);
+  var M = back ? mirrored() : null, T = back ? M.T : c128Templates(), N = back ? M.N : c128Norm();
   function samp(x0, u, n) {
     for (var q = 0; q < n; q++) {
-      var c = x0 + (q + 0.5) * u, a = Math.max(0, Math.round(c - u * 0.22)), b = Math.min(w - 1, Math.round(c + u * 0.22)), s = 0;
-      for (var z = a; z <= b; z++) s += v[z];
-      m[q] = b >= a ? s / (b - a + 1) : -255;
+      var c = x0 + (q + 0.5) * u, a = Math.round(c - u * 0.22), b = Math.round(c + u * 0.22);
+      if (a < 0) a = 0; if (b > w - 1) b = w - 1;
+      m[q] = b >= a ? (P[b + 1] - P[a]) / (b - a + 1) : -255;
     }
   }
-  // dark side of every rising edge
-  var up = [];
-  for (x = 3; x < w - 3; x++) { var g = v[x + 1] - v[x - 1]; if (g > 14 && g >= v[x] - v[x - 2] && g > v[x + 2] - v[x]) up.push(x); }
-  function snap(x0, u) { var b = x0, bd = 0.6 * u; for (var q = 0; q < up.length; q++) { var dd = Math.abs(up[q] - x0); if (dd < bd) { bd = dd; b = up[q]; } } return b; }
-  var cand = [];
-  for (i = 0; i < up.length; i++) for (var u0 = 1.4; u0 < Math.min(16, w / 120); u0 *= 1.04) {
-    var a0 = Math.max(0, Math.round(up[i] - 6 * u0)), a1 = Math.round(up[i] - 0.8 * u0), lo = 1e9, hi = -1e9;
-    samp(up[i], u0, 11);
-    var mx = -1e9, mn = 1e9; for (k = 0; k < 11; k++) { if (m[k] > mx) mx = m[k]; if (m[k] < mn) mn = m[k]; }
-    if (mx - mn < 25) continue;
-    for (x = a0; x < a1; x++) { if (v[x] < lo) lo = v[x]; if (v[x] > hi) hi = v[x]; }
-    if (hi > mn + (mx - mn) * 0.4) continue;                                    // needs a white margin before it
-    for (var c0 = 103; c0 < 106; c0++) { var sc = likeness(m, T[c0], 11); if (sc > 0.72) cand.push({ x: up[i], u: u0, c: c0, s: sc }); }
+  function snap(x0, u) {                                          // nearest white→black edge, between pixels
+    var lo = 0, hi = up.length; while (lo < hi) { var md = (lo + hi) >> 1; if (up[md] < x0) lo = md + 1; else hi = md; }
+    var b = -1, bd = 0.55 * u;
+    if (lo < up.length && up[lo] - x0 < bd) { bd = up[lo] - x0; b = up[lo]; }
+    if (lo > 0 && x0 - up[lo - 1] < bd) b = up[lo - 1];
+    if (b < 0) return x0;
+    var l = G[b - 1], c = G[b], r = G[b + 1], q = l - 2 * c + r;
+    return b + (q < 0 ? 0.5 * (l - r) / q : 0);
+  }
+  var cand = [], first = back ? 13 : 11;
+  for (i = 0; i < up.length; i++) for (var u0 = 1.4; u0 < Math.min(16, w / 120, gap[i] / 3.2); u0 *= 1.035) {
+    if (up[i] + u0 * 120 > w) break;
+    samp(up[i], u0, first);
+    var hiM = m[0], loM = m[0]; for (k = 1; k < first; k++) { if (m[k] > hiM) hiM = m[k]; if (m[k] < loM) loM = m[k]; }
+    var ma = Math.max(0, Math.round(up[i] - 5 * u0)), mb = Math.max(ma + 1, Math.round(up[i] - 0.7 * u0));
+    if ((P[mb] - P[ma]) / (mb - ma) > loM + (hiM - loM) * 0.4) continue;          // white margin before the first bar
+    var bonus = hintU && Math.abs(u0 / hintU - 1) < 0.08 ? 0.08 : 0;
+    if (back) { var sb = likeness(m, M.S, 13); if (sb > 0.68) cand.push({ x: up[i], u: u0, c: 0, s: sb + bonus }); }
+    else for (var c0 = 103; c0 < 106; c0++) { var sc = likeness(m, T[c0], 11); if (sc > 0.68) cand.push({ x: up[i], u: u0, c: c0, s: sc + bonus }); }
   }
   cand.sort(function (a, b) { return b.s - a.s; });
-  for (i = 0; i < Math.min(cand.length, 8); i++) {
-    var u = cand[i].u, pos = snap(cand[i].x + 11 * u, u), S = [], ok = false;
-    u = u * 0.5 + (pos - cand[i].x) / 11 * 0.5;
-    for (var s = 0; s < 26 && pos + 13 * u < w; s++) {
-      samp(pos, u, 13);
-      var st = s > 3 ? likeness(m, STOP, 13) : 0, row = new Float32Array(103), best = 0;
-      for (k = 0; k < 103; k++) { row[k] = likeness(m, T[k], 11); if (row[k] > best) best = row[k]; }
-      if (st > 0.72 && st > best - 0.12) { ok = true; break; }
-      if (best < 0.45) break;
-      S.push(row);
-      var nx = snap(pos + 11 * u, u);
-      u = u * 0.65 + (nx - pos) / 11 * 0.35; pos = nx;
+  // mirrored: a character starts with its last (white) bar, so character borders are black→white edges there; sampling is self-centred instead
+  var top = null, rowA = new Float32Array(103);
+  function score(pos, u, keep) {
+    samp(pos, u, 11);
+    var a = 0, y = 0, best = 0, bi = 0; for (k = 0; k < 11; k++) a += m[k]; a /= 11;
+    for (k = 0; k < 11; k++) { m[k] -= a; y += m[k] * m[k]; } y = Math.sqrt(y) || 1;
+    for (k = 0; k < 103; k++) {
+      var o = k * 11, z = (m[0] * N[o] + m[1] * N[o + 1] + m[2] * N[o + 2] + m[3] * N[o + 3] + m[4] * N[o + 4] + m[5] * N[o + 5] +
+        m[6] * N[o + 6] + m[7] * N[o + 7] + m[8] * N[o + 8] + m[9] * N[o + 9] + m[10] * N[o + 10]) / y;
+      if (keep) rowA[k] = z; if (z > best) best = z;
     }
-    if (ok && S.length > 4) return [{ start: cand[i].c, S: S }];
+    return best;
   }
-  return [];
+  for (i = 0; i < Math.min(cand.length, 10); i++) {
+    var u = cand[i].u, pos = cand[i].x + first * u, S = [], end = 0, sum = 0, startC = cand[i].c;
+    if (!back) { var p1 = snap(pos, u); u = u * 0.5 + (p1 - cand[i].x) / 11 * 0.5; pos = p1; }
+    for (var s = 0; s < 22 && pos + 11 * u < w; s++) {
+      if (OK_LEN[s]) {
+        samp(pos, u, 13);
+        if (!back) { if (likeness(m, STOP13, 13) > 0.7) end = 1; }
+        else {
+          samp(pos, u, 11); var bs = 0, q5 = 0;
+          for (var c3 = 103; c3 < 106; c3++) { var l3 = likeness(m, T[c3], 11); if (l3 > bs) { bs = l3; startC = c3; } }
+          for (k = 0; k < 4; k++) { samp(pos + (11 + k) * u, u, 1); q5 += m[0]; }            // white margin behind the start bars
+          samp(pos, u, 11); var dark = -1e9, lite = 1e9; for (k = 0; k < 11; k++) { if (m[k] > dark) dark = m[k]; if (m[k] < lite) lite = m[k]; }
+          if (bs > 0.68 && q5 / 4 < lite + (dark - lite) * 0.4) end = 1;
+        }
+        if (end) break;
+      }
+      // small search around the expected place
+      var d0 = back ? 0 : snap(pos, u) - pos, bestS = -1, bestD = 0, tries = [d0, d0 - 0.25 * u, d0 + 0.25 * u];
+      for (var t = 0; t < 3; t++) { var z1 = score(pos + tries[t], u, false) - (t ? 0.02 : 0); if (z1 > bestS) { bestS = z1; bestD = tries[t]; } if (!t && z1 > 0.9) break; }
+      if (bestS < 0.45) break;
+      pos += bestD; score(pos, u, true);
+      S.push(rowA.slice()); sum += bestS;
+      var nx = pos + 11 * u;
+      if (!back) { var sn = snap(nx, u); u = u * 0.7 + (sn - pos) / 11 * 0.3; nx = sn; } else u *= 1 + Math.max(-0.02, Math.min(0.02, bestD / u / 22));
+      pos = nx;
+    }
+    if (!end) continue;
+    var q9 = sum / S.length;
+    if (q9 < 0.76) continue;                                     // a false lock scores low
+    if (!top || q9 > top.q) top = { start: startC, S: back ? S.reverse() : S, u: u, q: q9 };
+    if (q9 > 0.85) break;
+  }
+  return top;
 }
 
 function text128(start, vals) {
@@ -3059,7 +3161,7 @@ function solve128(start, S) {
   function residue(vals) { var s = start; for (var i = 0; i < n; i++) s += (i + 1) * vals[i]; return (s - vals[n]) % 103; }
   var r0 = residue(base);
   if (r0 === 0) { var t0 = text128(start, base.slice(0, n)); return STRICT_ID.test(t0) && isHybbSticker(t0) ? { v: t0, fixed: 0 } : null; }
-  if (mean < 0.86) return null;
+  if (mean < 0.84) return null;
   var good = [];
   function consider(ch, loss) {
     var x = base.slice(); ch.forEach(function (c) { x[c[0]] = c[1]; });
@@ -3079,33 +3181,46 @@ function solve128(start, S) {
   return good[0];
 }
 
-/* im = straightened strip, not sharpened. Several heights and sharpening strengths are read;
-   readings of equal length are added up, which removes noise. */
-function softRead(im) {
-  var w = im.width, h = im.height, rows = Math.max(3, Math.round(h * 0.05)), sums = {};
-  var ways = [[Math.round(w / 700), 2], [Math.round(w / 700), 6], [Math.round(w / 400), 3]];
-  for (var y = 0; y < ways.length; y++) {
-    for (var f = 0.22; f < 0.8; f += 0.14) {
-      var v = barProfile(im.data, w, h, Math.min(h - rows, Math.round(h * f)), rows, Math.max(2, ways[y][0]), ways[y][1]);
-      for (var dir = 0; dir < 2; dir++) {
-        if (dir) v = Float32Array.from(v).reverse();                 // upside-down sticker
-        var t = track128(v);
-        t.forEach(function (r) {
-          var k = r.start + ':' + r.S.length + ':' + dir, g = sums[k];
-          if (!g) { sums[k] = { start: r.start, n: 1, S: r.S }; return; }
-          g.n++; g.S.forEach(function (row, i) { for (var q = 0; q < 103; q++) row[q] += r.S[i][q]; });
-        });
-        if (t.length) break;
+/* Evidence is added up: over several heights of the sticker, and over several camera pictures.
+   mem = {} kept by the live scanner (empty for a single photo). */
+var SOFT_WAYS = [[0.5, 2], [0.8, 4], [0.5, 7], [1.3, 3]];         // sharpening: [reach ÷ 400th of the strip, strength]
+function softRead(im, mem, quick) {
+  var w = im.width, h = im.height, rows = Math.max(3, Math.round(h * 0.06)), live = !!mem;
+  mem = mem || {}; mem.sums = mem.sums || {}; mem.way = mem.way || 0; mem.dir = mem.dir || 0;
+  var now = Date.now(), bands = quick ? [0.3, 0.5, 0.7] : [0.22, 0.36, 0.5, 0.64, 0.78], nWays = quick ? 2 : SOFT_WAYS.length, got = 0, good = 0;
+  for (var y = 0; y < nWays; y++) {
+    var way = SOFT_WAYS[(mem.way + y) % SOFT_WAYS.length], R = Math.max(2, Math.round(way[0] * w / 400));
+    for (var f = 0; f < bands.length; f++) {
+      var r = null;
+      for (var q = 0; q < 2 && !(r && r.q > 0.86); q++) {           // both reading directions, unless the first is a clear match
+        var dir = (mem.dir + q) % 2;
+        if (quick && q && good) break;
+        var line = sharpen(bandLine(im.data, w, Math.min(h - rows, Math.round(h * bands[f] - rows / 2)), rows, dir), R, way[1]);
+        var r1 = track128(line, false, mem.u);
+        if (!r1 || r1.q < 0.86) { var r2 = track128(line.reverse(), true, mem.u); if (r2 && (!r1 || r2.q > r1.q)) r1 = r2; }
+        if (r1 && (!r || r1.q > r.q)) { r = r1; r.dir = dir; }
+      }
+      if (r) {
+        got++;
+        if (r.q > 0.86) { good++; mem.dir = r.dir; mem.u = r.u; }
+        var k = r.start + ':' + r.S.length + ':' + r.dir, g = mem.sums[k];
+        if (!g || now - g.t > 3000) g = mem.sums[k] = { start: r.start, n: 0, S: r.S.map(function () { return new Float32Array(103); }) };
+        if (g.n > 24) { g.S.forEach(function (row) { for (var c = 0; c < 103; c++) row[c] *= 0.5; }); g.n *= 0.5; }
+        g.n++; g.t = now;
+        for (var c1 = 0; c1 < r.S.length; c1++) for (var c2 = 0; c2 < 103; c2++) g.S[c1][c2] += r.S[c1][c2];
       }
     }
-    var list = Object.keys(sums).map(function (k) { return sums[k]; }).sort(function (a, b) { return b.n - a.n; });
-    for (var i = 0; i < list.length; i++) {
-      var g = list[i]; if (g.n < 2) break;
-      var s = solve128(g.start, g.S.map(function (row) { return row.map(function (q) { return q / g.n; }); }));
+    var list = Object.keys(mem.sums).map(function (k) { return mem.sums[k]; }).filter(function (g) { return now - g.t < 3000 && g.n >= 2; })
+      .sort(function (a, b) { return b.n - a.n; });
+    for (var i = 0; i < Math.min(2, list.length); i++) {
+      var g2 = list[i], s = solve128(g2.start, g2.S.map(function (row) { return row.map(function (z) { return z / g2.n; }); }));
       if (s && s.v && s.fixed) REPAIRED[s.v] = 1;
       if (s && s.v) return [{ v: s.v, f: 'code_128', fixed: s.fixed }];
     }
+    if (live && good) break;                                        // seen but not certain: the next picture adds more
   }
+  if (!got) mem.u = 0;
+  if (!got) mem.way = (mem.way + 1) % SOFT_WAYS.length;            // look differently next time
   return [];
 }
 
@@ -3229,6 +3344,26 @@ function whiteEnds(im) {
   for (y = 0; y < h; y++) for (x = 0; x < w; x++) if (x < lo - 1 || x > hi + 1) { var i = (y * w + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; }
   return im;
 }
+/* one quick look at the live camera: find the bars, straighten them, read, add to the evidence */
+var LV = { small: null, strip: null };
+function quickLook(v, mem) {
+  var sw = v.videoWidth, sh = v.videoHeight, k = Math.min(1, 1100 / Math.max(sw, sh));
+  var c = LV.small = LV.small || document.createElement('canvas'), W = Math.round(sw * k), H = Math.round(sh * k);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  c.getContext('2d', { willReadFrequently: true }).drawImage(v, 0, 0, W, H);
+  var spots = findBars(c), out = [];
+  mem.strips = [];
+  for (var i = 0; i < spots.length; i++) {
+    var st = barStrip(v, sw, sh, k, spots[i], 1);
+    var raw = st.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, st.width, st.height);
+    st.width = st.height = 0;
+    mem.strips.push(raw);
+    out = softRead(raw, mem, true);
+    if (goodReads(out).length) break;
+  }
+  return out;
+}
+
 
 /* phone's own scanner (Android), limited to our formats */
 function getDetector() {
@@ -3442,20 +3577,33 @@ function startScanLoop() {
   }
 
   var wasm = loadWasm().catch(function () {}), old = loadZXing().catch(function () {});
-  getDetector().then(function (d) { return d ? [d] : Promise.race([wasm, old]).then(function () { return [null]; }); }).then(function (r) {
+  // start at once: the built-in reader needs no download; the others join when they are ready
+  Promise.race([getDetector(), new Promise(function (ok) { setTimeout(function () { ok(null); }, 250); })]).then(function (d) { return [d]; }).then(function (r) {
     var det = r[0];
-    if (!det) Promise.all([wasm, old]).then(function () {
-      if (alive() && !WASM_READY && !window.ZXing) $('camHint').textContent = 'Scanner could not load (weak internet). Close and type the last 3 digits.';
-    });
+    if (!det) getDetector().then(function (d) { det = d; });
+    var mem = {}, aux = false, nth = 0, lastT = -1;
+    CAM.stats = { n: 0, ms: 0 };
+    function helper() {                                            // phone's own reader / ZXing, one at a time
+      if (aux) return;
+      aux = true;
+      var end = function (list) { aux = false; if (list && alive() && !CAM.paused) vote(list); };
+      var turn = nth;
+      if (det && turn % 2) { det.detect(v).then(biggestFirst).then(end, function () { end(); }); return; }
+      if (!WASM_READY) { if (window.ZXing) readFrame(null, v, v.videoWidth, v.videoHeight, turn, 1700).then(end, function () { end(); }); else end(); return; }
+      if (mem.strips && mem.strips[0] && turn % 3) wasmRead(turn % 3 === 1 ? mem.strips[0] : whiteEnds(mem.strips[0])).then(end, function () { end(); });
+      else wasmLook(v, v.videoWidth, v.videoHeight, LOOKS[turn % LOOKS.length], 1400).then(end, function () { end(); });
+    }
     (function tick() {
       if (!alive()) return;
-      if (CAM.paused || !v.videoWidth) { setTimeout(tick, 120); return; }
-      var tStart = performance.now();
-      readFrame(det, v, v.videoWidth, v.videoHeight, step++, 1700).then(function (list) {
-        CAM.stats = CAM.stats || { n: 0, ms: 0 }; CAM.stats.n++; CAM.stats.ms += performance.now() - tStart;
-        if (alive() && !CAM.paused) vote(list);
-        setTimeout(tick, 15);
-      }).catch(function () { setTimeout(tick, 150); });
+      if (CAM.paused || !v.videoWidth) { mem.sums = {}; setTimeout(tick, 80); return; }
+      if (v.currentTime === lastT) { setTimeout(tick, 12); return; }   // same picture as before
+      lastT = v.currentTime;
+      var tStart = performance.now(), r = [];
+      try { r = quickLook(v, mem); } catch (e) { r = []; }
+      CAM.stats.n++; CAM.stats.ms += performance.now() - tStart;
+      if (r.length) vote(r);
+      else if (!CAM.paused && ++nth % 5 === 0) helper();
+      setTimeout(tick, 8);
     })();
   });
 }
