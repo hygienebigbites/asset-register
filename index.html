@@ -1037,7 +1037,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-28.3';
+var APP_VERSION = '2026-12-28.4';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -2869,6 +2869,7 @@ var VOTE_WINDOW = 4000; // ms
 var SCAN_FORMATS = ['code_39', 'code_128', 'code_93', 'ean_13', 'ean_8', 'upc_a', 'itf', 'qr_code', 'data_matrix'];
 
 function readsNeeded(code) {
+  if (REPAIRED[code]) return 2;                                   // damaged sticker: two matching reads
   if (sureId(code)) return 1;
   if (isHybbSticker(code)) return CAM.capturing ? 1 : HYBB_MATCHES;
   return CAM.capturing ? 2 : SCAN_MATCHES;
@@ -2944,6 +2945,170 @@ function sharpBand(c, amount) {
   }
   return im;
 }
+/* =========================================
+   REPAIRING READER for damaged Code 128 stickers
+   The label printer leaves thin white lines through the bars, so a character
+   has a wrong bar. Normal readers then reject the whole code. This one scores every
+   character against all patterns, and uses the check character inside the barcode to work
+   out the damaged one. A repaired code is accepted only if it is a complete HYBB ID with a
+   kitchen that exists, and no other answer is close.
+========================================= */
+var C128 = ('212222222122222221121223121322131222122213122312132212221213221312231212112232122132122231113222123122123221' +
+  '223211221132221231213212223112312131311222321122321221312212322112322211212123212321232121111323131123131321' +
+  '112313132113132311211313231113231311112133112331132131113123113321133121313121211331231131213113213311213131' +
+  '311123311321331121312113312311332111314111221411431111111224111422121124121421141122141221112214112412122114' +
+  '122411142112142211241211221114413111241112134111111242121142121241114212124112124211411212421112421211212141' +
+  '214121412121111143111341131141114113114311411113411311113141114131311141411131211412211214211232').match(/.{6}/g);
+var C128T = null;                                                 // each pattern as 11 × ±1
+function c128Templates() {
+  if (!C128T) C128T = C128.map(function (p) {
+    var o = []; for (var i = 0; i < 6; i++) for (var j = 0; j < +p[i]; j++) o.push(i % 2 ? -1 : 1);
+    return o;
+  });
+  return C128T;
+}
+
+/* brightness along the bars, sharpened by "amt" over ±R pixels, dark = high */
+function barProfile(d, w, h, y0, rows, R, amt) {
+  var p = new Float32Array(w), q = new Float32Array(w), x, y;
+  for (y = y0; y < y0 + rows; y++) for (x = 0; x < w; x++) p[x] -= d[(y * w + x) * 4 + 1] / rows;
+  var run = 0, n = 0;
+  for (x = 0; x < R; x++) { run += p[x]; n++; }
+  for (x = 0; x < w; x++) {
+    if (x + R < w) { run += p[x + R]; n++; }
+    if (x - R - 1 >= 0) { run -= p[x - R - 1]; n--; }
+    q[x] = p[x] + amt * (p[x] - run / n);
+  }
+  return q;
+}
+
+/* similarity −1…1 of 11 (or 13) samples with a pattern; brightness and contrast do not matter */
+function likeness(m, t, L) {
+  var a = 0, b = 0, k; for (k = 0; k < L; k++) { a += m[k]; b += t[k]; } a /= L; b /= L;
+  var x = 0, y = 0, z = 0; for (k = 0; k < L; k++) { var p = m[k] - a, q = t[k] - b; x += p * q; y += p * p; z += q * q; }
+  return y < 1 ? 0 : x / Math.sqrt(y * z);
+}
+
+/* follow the characters from the start pattern to the stop pattern → score of all values per character */
+function track128(v) {
+  var w = v.length, x, i, k, T = c128Templates(), STOP = [1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, 1], m = new Float32Array(13);
+  function samp(x0, u, n) {
+    for (var q = 0; q < n; q++) {
+      var c = x0 + (q + 0.5) * u, a = Math.max(0, Math.round(c - u * 0.22)), b = Math.min(w - 1, Math.round(c + u * 0.22)), s = 0;
+      for (var z = a; z <= b; z++) s += v[z];
+      m[q] = b >= a ? s / (b - a + 1) : -255;
+    }
+  }
+  // dark side of every rising edge
+  var up = [];
+  for (x = 3; x < w - 3; x++) { var g = v[x + 1] - v[x - 1]; if (g > 14 && g >= v[x] - v[x - 2] && g > v[x + 2] - v[x]) up.push(x); }
+  function snap(x0, u) { var b = x0, bd = 0.6 * u; for (var q = 0; q < up.length; q++) { var dd = Math.abs(up[q] - x0); if (dd < bd) { bd = dd; b = up[q]; } } return b; }
+  var cand = [];
+  for (i = 0; i < up.length; i++) for (var u0 = 1.4; u0 < Math.min(16, w / 120); u0 *= 1.04) {
+    var a0 = Math.max(0, Math.round(up[i] - 6 * u0)), a1 = Math.round(up[i] - 0.8 * u0), lo = 1e9, hi = -1e9;
+    samp(up[i], u0, 11);
+    var mx = -1e9, mn = 1e9; for (k = 0; k < 11; k++) { if (m[k] > mx) mx = m[k]; if (m[k] < mn) mn = m[k]; }
+    if (mx - mn < 25) continue;
+    for (x = a0; x < a1; x++) { if (v[x] < lo) lo = v[x]; if (v[x] > hi) hi = v[x]; }
+    if (hi > mn + (mx - mn) * 0.4) continue;                                    // needs a white margin before it
+    for (var c0 = 103; c0 < 106; c0++) { var sc = likeness(m, T[c0], 11); if (sc > 0.72) cand.push({ x: up[i], u: u0, c: c0, s: sc }); }
+  }
+  cand.sort(function (a, b) { return b.s - a.s; });
+  for (i = 0; i < Math.min(cand.length, 8); i++) {
+    var u = cand[i].u, pos = snap(cand[i].x + 11 * u, u), S = [], ok = false;
+    u = u * 0.5 + (pos - cand[i].x) / 11 * 0.5;
+    for (var s = 0; s < 26 && pos + 13 * u < w; s++) {
+      samp(pos, u, 13);
+      var st = s > 3 ? likeness(m, STOP, 13) : 0, row = new Float32Array(103), best = 0;
+      for (k = 0; k < 103; k++) { row[k] = likeness(m, T[k], 11); if (row[k] > best) best = row[k]; }
+      if (st > 0.72 && st > best - 0.12) { ok = true; break; }
+      if (best < 0.45) break;
+      S.push(row);
+      var nx = snap(pos + 11 * u, u);
+      u = u * 0.65 + (nx - pos) / 11 * 0.35; pos = nx;
+    }
+    if (ok && S.length > 4) return [{ start: cand[i].c, S: S }];
+  }
+  return [];
+}
+
+function text128(start, vals) {
+  var set = start === 105 ? 'C' : start === 103 ? 'A' : 'B', t = '';
+  for (var i = 0; i < vals.length; i++) {
+    var c = vals[i];
+    if (set === 'C') { if (c < 100) t += (c < 10 ? '0' : '') + c; else if (c === 100) set = 'B'; else if (c === 101) set = 'A'; }
+    else if (c < 96) t += set === 'A' && c > 63 ? '?' : String.fromCharCode(32 + c);
+    else if (c === 99) set = 'C'; else if (c === 100) set = 'B'; else if (c === 101) set = 'A';
+  }
+  return t;
+}
+
+var STRICT_ID = /^[A-Z]{2}-[A-Z]{3}\d{2}\.?[A-Z]{3}(\d{2})?-\d{3}$/;
+var REPAIRED = {};                                                // codes whose sticker is damaged
+
+/* best reading that satisfies the check character; at most 1 character repaired */
+function solve128(start, S) {
+  var n = S.length - 1, top = S.map(function (r) {
+    var a = []; for (var k = 0; k < 103; k++) a.push(k);
+    a.sort(function (x, y) { return r[y] - r[x]; });
+    return a.slice(0, 12).map(function (k) { return { v: k, loss: r[a[0]] - r[k], s: r[k] }; });
+  });
+  var mean = top.reduce(function (s, t) { return s + t[0].s; }, 0) / top.length;
+  if (mean < 0.6) return null;
+  var base = top.map(function (t) { return t[0].v; });
+  function residue(vals) { var s = start; for (var i = 0; i < n; i++) s += (i + 1) * vals[i]; return (s - vals[n]) % 103; }
+  var r0 = residue(base);
+  if (r0 === 0) { var t0 = text128(start, base.slice(0, n)); return STRICT_ID.test(t0) && isHybbSticker(t0) ? { v: t0, fixed: 0 } : null; }
+  if (mean < 0.86) return null;
+  var good = [];
+  function consider(ch, loss) {
+    var x = base.slice(); ch.forEach(function (c) { x[c[0]] = c[1]; });
+    var t = text128(start, x.slice(0, n));
+    if (STRICT_ID.test(t) && sureId(t)) good.push({ v: t, loss: loss, fixed: ch.length });
+  }
+  var i, a, wt = function (q) { return q === n ? -1 : q + 1; }, md = function (q) { return ((q % 103) + 103) % 103; };
+  for (i = 0; i <= n; i++) for (a = 1; a < top[i].length; a++) {
+    var A = top[i][a]; if (A.loss > 0.45) break;
+    var r1 = md(r0 + wt(i) * (A.v - base[i]));
+    if (!r1) { consider([[i, A.v]], A.loss); continue; }
+    // a second damaged character is not guessed: that could give a wrong ID
+  }
+  good.sort(function (x, y) { return x.loss - y.loss; });
+  var other = good.filter(function (g) { return g.v !== good[0].v; })[0];
+  if (!good.length || (other && other.loss - good[0].loss < 0.16)) return null;     // not certain → no answer
+  return good[0];
+}
+
+/* im = straightened strip, not sharpened. Several heights and sharpening strengths are read;
+   readings of equal length are added up, which removes noise. */
+function softRead(im) {
+  var w = im.width, h = im.height, rows = Math.max(3, Math.round(h * 0.05)), sums = {};
+  var ways = [[Math.round(w / 700), 2], [Math.round(w / 700), 6], [Math.round(w / 400), 3]];
+  for (var y = 0; y < ways.length; y++) {
+    for (var f = 0.22; f < 0.8; f += 0.14) {
+      var v = barProfile(im.data, w, h, Math.min(h - rows, Math.round(h * f)), rows, Math.max(2, ways[y][0]), ways[y][1]);
+      for (var dir = 0; dir < 2; dir++) {
+        if (dir) v = Float32Array.from(v).reverse();                 // upside-down sticker
+        var t = track128(v);
+        t.forEach(function (r) {
+          var k = r.start + ':' + r.S.length + ':' + dir, g = sums[k];
+          if (!g) { sums[k] = { start: r.start, n: 1, S: r.S }; return; }
+          g.n++; g.S.forEach(function (row, i) { for (var q = 0; q < 103; q++) row[q] += r.S[i][q]; });
+        });
+        if (t.length) break;
+      }
+    }
+    var list = Object.keys(sums).map(function (k) { return sums[k]; }).sort(function (a, b) { return b.n - a.n; });
+    for (var i = 0; i < list.length; i++) {
+      var g = list[i]; if (g.n < 2) break;
+      var s = solve128(g.start, g.S.map(function (row) { return row.map(function (q) { return q / g.n; }); }));
+      if (s && s.v && s.fixed) REPAIRED[s.v] = 1;
+      if (s && s.v) return [{ v: s.v, f: 'code_128', fixed: s.fixed }];
+    }
+  }
+  return [];
+}
+
 /* Find the bars anywhere in the picture, at any angle.
    Bars are the place where brightness changes strongly in ONE direction only.
    → {x, y, a}: centre and the angle along which the bars run */
@@ -3019,19 +3184,21 @@ function barStrip(src, sw, sh, k, r, up) {
 
 /* find → straighten → read (plain, sharpened, strongly sharpened) */
 function readFound(src, sw, sh, sharps) {
-  if (!WASM_READY) return Promise.resolve([]);
   var k = Math.min(1, 1920 / Math.max(sw, sh));
   var c = document.createElement('canvas'); c.width = Math.round(sw * k); c.height = Math.round(sh * k);
   c.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, c.width, c.height);
   var spots = findBars(c);
   c.width = c.height = 0;
   var jobs = [];
-  spots.forEach(function (r) { sharps.forEach(function (a) { jobs.push([r, a]); }); });
+  spots.forEach(function (r) { sharps.forEach(function (a, n) { jobs.push([r, a, !n]); }); });
   return jobs.reduce(function (p, j) {
     return p.then(function (g) {
       if (goodReads(g).length) return g;
       var st = barStrip(src, sw, sh, k, j[0], 1);
-      var im = j[1] && j[1] !== 'w' ? sharpBand(st, Math.abs(j[1])) : st.getContext('2d').getImageData(0, 0, st.width, st.height);
+      var raw = st.getContext('2d').getImageData(0, 0, st.width, st.height);
+      var soft = j[2] ? softRead(raw) : [];                          // copes with print damage, blur and reflections
+      if (goodReads(soft).length) { st.width = st.height = 0; return soft; }
+      var im = j[1] && j[1] !== 'w' ? sharpBand(st, Math.abs(j[1])) : raw;
       if (j[1] === 'w' || j[1] < 0) im = whiteEnds(im);
       st.width = st.height = 0;
       return wasmRead(im);
@@ -3391,6 +3558,8 @@ function showScanConfirm(code, format) {
   var pid = parseId(code);
   $('camConfirm').querySelector('.cc-p').innerHTML = pid && pid.place && S.outlet && pid.place !== S.outlet
     ? '<b style="color:#b91c1c">⚠ This sticker belongs to ' + esc(pid.place) + '</b>, you selected ' + esc(S.outlet) + '. Check the sticker and the outlet.'
+    : REPAIRED[code]
+    ? '<b style="color:#b45309">The bars on this sticker are damaged by the printer.</b> Compare every letter and digit with the sticker before you continue.'
     : isHybbSticker(code)
     ? 'Check it matches the number printed under the bars.'
     : '<b style="color:#b45309">⚠ This may be the maker\'s barcode.</b> HYBB stickers look like CH-CMP01CHN10-005. Scan the HYBB sticker instead, if there is one.';
