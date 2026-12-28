@@ -479,6 +479,7 @@
       .tab-dash { padding-left: 12px; padding-right: 12px; }
     }
     @media (max-width: 390px) { .tab { font-size: 12px; } .tab .pill { margin-left: 1px; padding: 1px 4px; font-size: 10px; } }
+    .cam-type { display: block; margin: 10px auto 0; background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.6); color: #fff; border-radius: 999px; padding: 10px 18px; font-size: 14px; font-weight: bold; cursor: pointer; }
 
   </style>
 
@@ -626,6 +627,7 @@
   <div class="cam-top"><b id="camTitle"></b><button type="button" class="cam-x" onclick="closeCamera(null)" aria-label="Close camera">✕</button></div>
   <div class="cam-view"><video id="camVideo" playsinline muted autoplay></video><div class="cam-frame" id="camFrame"></div></div>
   <div class="cam-hint" id="camHint"></div>
+  <button type="button" class="cam-type" id="camType" onclick="closeCamera('type')">⌨ Type the number</button>
   <div class="cam-confirm hide" id="camConfirm">
     <div class="cc-l">Barcode read</div>
     <div class="cc-code" id="camCode"></div>
@@ -1035,7 +1037,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-28.1';
+var APP_VERSION = '2026-12-28.3';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -2284,6 +2286,7 @@ function renderUnitForm(it, u, copiedNow) {
     var unit = u;
     openCamera('scan', 'Scan barcode').then(function (code) {
       if (code === 'fallback') { $('scanInput').value = ''; $('scanInput').click(); return; }
+      if (code === 'type') { (fb.querySelector('.l3r input') || bcIn).focus(); return; }
       if (code) applyBarcode(unit, code);
     });
   };
@@ -2719,9 +2722,10 @@ function openCamera(mode, title) {
     CAM.mode = mode; CAM.resolve = resolve;
     $('camTitle').textContent = title;
     $('camHint').textContent = mode === 'scan'
-      ? 'Hold the phone a hand’s length away. Long sticker? Turn the phone sideways ↔ – it reads both ways.'
+      ? 'Show the whole sticker, end to end. It can be at any angle.'
       : 'Keep the full item inside the frame, then tap the round button.';
     $('camShot').classList.remove('hide');
+    $('camType').classList.toggle('hide', mode !== 'scan');
     $('camShot').classList.toggle('scanmode', mode === 'scan');
     $('camShotLbl').textContent = mode === 'scan' ? '📸 Capture' : '';
     $('camFrame').classList.toggle('scan', mode === 'scan');
@@ -2730,7 +2734,7 @@ function openCamera(mode, title) {
     var big = mode === 'scan';
     navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: big ? 1920 : 1280 }, height: { ideal: big ? 1080 : 960 } }
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: big ? (navigator.deviceMemory && navigator.deviceMemory < 4 ? 1920 : 2560) : 1280 }, height: { ideal: big ? (navigator.deviceMemory && navigator.deviceMemory < 4 ? 1080 : 1440) : 960 } }
     }).then(function (st) {
       if (!CAM.resolve) { st.getTracks().forEach(function (t) { t.stop(); }); return; }
       CAM.stream = st;
@@ -2940,6 +2944,124 @@ function sharpBand(c, amount) {
   }
   return im;
 }
+/* Find the bars anywhere in the picture, at any angle.
+   Bars are the place where brightness changes strongly in ONE direction only.
+   → {x, y, a}: centre and the angle along which the bars run */
+function findBars(c) {
+  var w = c.width, h = c.height, d = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  var B = Math.max(16, Math.round(Math.min(w, h) / 36)), cw = Math.floor(w / B), chh = Math.floor(h / B), n = cw * chh;
+  var xx = new Float32Array(n), yy = new Float32Array(n), xy = new Float32Array(n);
+  for (var y = 1; y < chh * B - 1; y += 2) {
+    var cy = Math.floor(y / B) * cw, o = y * w;
+    for (var x = 1; x < cw * B - 1; x++) {
+      var i = (o + x) * 4 + 1;                                    // green channel is enough
+      var gx = d[i + 4] - d[i - 4], gy = d[i + w * 4] - d[i - w * 4];
+      var k = cy + Math.floor(x / B);
+      xx[k] += gx * gx; yy[k] += gy * gy; xy[k] += gx * gy;
+    }
+  }
+  // each cell: strength of one-directional change; then the best neighbourhood of agreeing cells
+  var s = new Float32Array(n), co = new Float32Array(n), si = new Float32Array(n), q;
+  for (q = 0; q < n; q++) {
+    var dx = xx[q] - yy[q], t = 2 * xy[q], len = Math.sqrt(dx * dx + t * t), sum = xx[q] + yy[q];
+    var coh = sum > 0 ? len / sum : 0;
+    s[q] = coh > 0.45 ? Math.sqrt(len) * coh : 0;
+    if (len) { co[q] = dx / len; si[q] = t / len; }
+  }
+  var best = [], R = 3;
+  for (var cy2 = 0; cy2 < chh; cy2++) for (var cx = 0; cx < cw; cx++) {
+    var sc = 0, ss = 0;
+    for (var j = -1; j <= 1; j++) for (var m = -R; m <= R; m++) {
+      // look along the bars' own direction
+      var me = cy2 * cw + cx; if (!s[me]) continue;
+      var an = 0.5 * Math.atan2(si[me], co[me]);
+      var X = Math.round(cx + m * Math.cos(an) - j * Math.sin(an)), Y = Math.round(cy2 + m * Math.sin(an) + j * Math.cos(an));
+      if (X < 0 || Y < 0 || X >= cw || Y >= chh) continue;
+      var p = Y * cw + X; sc += s[p] * co[p]; ss += s[p] * si[p];
+    }
+    best.push([Math.sqrt(sc * sc + ss * ss), cx, cy2, 0.5 * Math.atan2(ss, sc)]);
+  }
+  best.sort(function (a, b) { return b[0] - a[0]; });
+  if (!best.length || !best[0][0]) return [];
+  var out = [];
+  for (q = 0; q < best.length && out.length < 2; q++) {
+    var b0 = best[q];
+    if (b0[0] < best[0][0] * 0.35) break;
+    // exact line: average the agreeing cells lying along this direction
+    var ca = Math.cos(b0[3]), sa = Math.sin(b0[3]), W = 0, off = 0, along = 0, C2 = 0, S2 = 0;
+    for (var e = 0; e < n; e++) {
+      if (!s[e]) continue;
+      var ex = e % cw - b0[1], ey = Math.floor(e / cw) - b0[2], v = -ex * sa + ey * ca, u = ex * ca + ey * sa;
+      if (Math.abs(v) > 2.6 + Math.abs(u) * 0.12) continue;
+      if (co[e] * Math.cos(2 * b0[3]) + si[e] * Math.sin(2 * b0[3]) < 0.8) continue;
+      W += s[e]; off += v * s[e]; along += u * s[e]; C2 += co[e] * s[e]; S2 += si[e] * s[e];
+    }
+    if (!W) continue;
+    off /= W; along /= W;
+    var r = { x: (b0[1] + along * ca - off * sa + 0.5) * B, y: (b0[2] + along * sa + off * ca + 0.5) * B, a: 0.5 * Math.atan2(S2, C2) };
+    if (out.some(function (z) { return Math.abs(-(r.x - z.x) * Math.sin(z.a) + (r.y - z.y) * Math.cos(z.a)) < B * 3; })) continue;
+    out.push(r);
+  }
+  return out;
+}
+
+/* cut the found bars out as a straight horizontal strip */
+function barStrip(src, sw, sh, k, r, up) {
+  var L = Math.min(2800, Math.round(Math.sqrt(sw * sw + sh * sh) * up)), H = Math.round(Math.min(sw, sh) * 0.13 * up);
+  var c = document.createElement('canvas'); c.width = L; c.height = H;
+  var x = c.getContext('2d', { willReadFrequently: true });
+  x.fillStyle = '#fff'; x.fillRect(0, 0, L, H);                   // white outside the picture = clean margin
+  x.imageSmoothingQuality = 'high';
+  x.translate(L / 2, H / 2); x.rotate(-r.a); x.scale(up, up); x.translate(-r.x / k, -r.y / k);
+  x.drawImage(src, 0, 0);
+  return c;
+}
+
+/* find → straighten → read (plain, sharpened, strongly sharpened) */
+function readFound(src, sw, sh, sharps) {
+  if (!WASM_READY) return Promise.resolve([]);
+  var k = Math.min(1, 1920 / Math.max(sw, sh));
+  var c = document.createElement('canvas'); c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+  c.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, c.width, c.height);
+  var spots = findBars(c);
+  c.width = c.height = 0;
+  var jobs = [];
+  spots.forEach(function (r) { sharps.forEach(function (a) { jobs.push([r, a]); }); });
+  return jobs.reduce(function (p, j) {
+    return p.then(function (g) {
+      if (goodReads(g).length) return g;
+      var st = barStrip(src, sw, sh, k, j[0], 1);
+      var im = j[1] && j[1] !== 'w' ? sharpBand(st, Math.abs(j[1])) : st.getContext('2d').getImageData(0, 0, st.width, st.height);
+      if (j[1] === 'w' || j[1] < 0) im = whiteEnds(im);
+      st.width = st.height = 0;
+      return wasmRead(im);
+    });
+  }, Promise.resolve([]));
+}
+
+/* labels cut close to the bars have no white margin, which readers need:
+   paint everything outside the first and last bar white */
+function whiteEnds(im) {
+  var w = im.width, h = im.height, d = im.data, p = new Float32Array(w), x, y;
+  for (y = Math.floor(h * 0.4); y < h * 0.6; y++) for (x = 0; x < w; x++) p[x] += d[(y * w + x) * 4 + 1];
+  var g = new Float32Array(w), mx = 0;
+  for (x = 2; x < w - 2; x++) { g[x] = Math.abs(p[x + 2] - p[x - 2]); if (g[x] > mx) mx = g[x]; }
+  var win = Math.max(12, Math.round(w / 60)), run = 0, lo = -1, hi = -1;
+  var on = function (i) { return g[i] > mx * 0.3 ? 1 : 0; };
+  for (x = 0; x < w; x++) {                                       // busy = many edges inside a short window
+    run += on(x); if (x >= win) run -= on(x - win);
+    if (run > win * 0.45) { if (lo < 0) lo = x - win; hi = x; }
+  }
+  if (lo < 0 || hi - lo < w * 0.1) return im;
+  // step outwards to the true first / last edge
+  for (x = Math.max(2, lo - win); x < lo + win && !on(x); x++); lo = x;
+  for (x = Math.min(w - 3, hi + win); x > hi - win && !on(x); x--); hi = x;
+  // the edge of the label itself (dark wall → white label) is not a bar: move past it
+  if (p[Math.min(w - 1, lo + 3)] > p[Math.max(0, lo - 3)]) { for (x = lo; x < lo + win && on(x); x++); lo = x + 1; }
+  if (p[Math.max(0, hi - 3)] > p[Math.min(w - 1, hi + 3)]) { for (x = hi; x > hi - win && on(x); x--); hi = x - 1; }
+  for (y = 0; y < h; y++) for (x = 0; x < w; x++) if (x < lo - 1 || x > hi + 1) { var i = (y * w + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; }
+  return im;
+}
 
 /* phone's own scanner (Android), limited to our formats */
 function getDetector() {
@@ -3090,12 +3212,17 @@ function readFrame(det, src, sw, sh, step, maxLong) {
   var vertical = look[0];
   var p = Promise.resolve([]);
   if (det) {
-    var c0 = bandCanvas(src, sw, sh, vertical, maxLong);
-    p = det.detect(c0).then(biggestFirst).catch(function () { return []; });
+    // Google's reader (same one as the phone's camera) gets the WHOLE picture, so angle and position do not matter
+    p = det.detect(src).then(biggestFirst).catch(function () { return []; }).then(function (f) {
+      if (goodReads(f).length || step % 2) return f;
+      var c0 = bandCanvas(src, sw, sh, vertical, maxLong);
+      return det.detect(c0).then(biggestFirst).catch(function () { return []; });
+    });
   }
   return p.then(function (found) {
     if (goodReads(found).length) return found;
-    return wasmLook(src, sw, sh, look, 1900);
+    if (step % 3 !== 2) return readFound(src, sw, sh, step % 3 ? ['w', -2.5, 5] : [0, 2.5]);     // anywhere, any angle
+    return wasmLook(src, sw, sh, LOOKS[Math.floor(step / 3) % LOOKS.length], 1900);
   }).then(function (found) {
     if (goodReads(found).length || !window.ZXing) return found;
     if (WASM_READY && step % 3) return found;                            // spare reader: every 3rd frame is enough
@@ -3141,9 +3268,9 @@ function startScanLoop() {
     // gentle tips while nothing is read
     var waited = now - t0;
     if (!Object.keys(votes).length && waited > 4000 && tipShown < 1) {
-      tipShown = 1; $('camHint').textContent = 'Tip: turn the phone sideways ↔ and hold it a hand’s length away.';
+      tipShown = 1; $('camHint').textContent = 'Move back a little until the bars look sharp. Both ends must be visible.';
     } else if (!Object.keys(votes).length && waited > 9000 && tipShown < 2) {
-      tipShown = 2; $('camHint').textContent = 'Still not read? Tap 📸 Capture, switch on 🔦 Light, or type the number.';
+      tipShown = 2; $('camHint').textContent = 'Still not read? Use 🔦 Light, wipe the sticker, or tap ⌨ Type the number.';
     }
   }
 
@@ -3185,6 +3312,16 @@ function captureScan() {
     return new ImageCapture(track).takePhoto()
       .then(function (blob) { return createImageBitmap(blob); })
       .then(function (bmp) {
+        return (det ? det.detect(bmp).then(biggestFirst).catch(function () { return []; }) : Promise.resolve([])).then(function (g) {
+          return goodReads(g).length ? g : readFound(bmp, bmp.width, bmp.height, [0, 2.5, 'w', -2.5, 5]);
+        }).then(function (g) {
+          g = goodReads(g);
+          if (g.length && CAM.capturing && CAM.session === session && CAM.voteNow) { CAM.voteNow([g[0], g[0]]); bmp.close(); return null; }
+          return bmp;
+        });
+      })
+      .then(function (bmp) {
+        if (!bmp) return;
         var looks = bmp.height > bmp.width ? [false, true] : [false];
         var found = [];
         return looks.reduce(function (chain, vertical) {
@@ -3216,8 +3353,8 @@ function captureScan() {
   setTimeout(function () {
     if (!CAM.capturing || CAM.session !== session) return;
     CAM.capturing = false;
-    $('camHint').textContent = 'Could not read it. Turn the phone sideways ↔, keep a hand’s length away, tap 📸 again – or type the number.';
-  }, 5000);
+    $('camHint').textContent = 'Could not read it. Move back until the bars look sharp and tap 📸 again, or tap ⌨ Type the number.';
+  }, 8000);
 }
 
 /* keep focusing; zoom 2× when possible (staff hold further away = sharp); torch button */
@@ -3230,7 +3367,12 @@ function tuneCamera(stream) {
   try { caps = track.getCapabilities() || {}; } catch (e) { caps = {}; }
   var adv = [];
   if (caps.focusMode && caps.focusMode.indexOf('continuous') > -1) adv.push({ focusMode: 'continuous' });
-  if (CAM.mode === 'scan' && caps.zoom && caps.zoom.max >= 1.5) adv.push({ zoom: Math.min(2, caps.zoom.max) });
+  // start without zoom (2x used to cut the ends of long stickers); try a little zoom only if nothing is read
+  if (CAM.mode === 'scan' && caps.zoom && caps.zoom.max >= 1.5) {
+    [[4000, 1.5], [9000, Math.max(1, caps.zoom.min || 1)]].forEach(function (z) {
+      setTimeout(function () { if (CAM.stream === stream && !CAM.paused) track.applyConstraints({ advanced: [{ zoom: z[1] }] }).catch(function () {}); }, z[0]);
+    });
+  }
   if (adv.length) track.applyConstraints({ advanced: adv }).catch(function () {});
   if (caps.torch) {
     var on = false;
@@ -3259,7 +3401,7 @@ function showScanConfirm(code, format) {
   };
   $('camAgain').onclick = function () {
     $('camConfirm').classList.add('hide');
-    $('camHint').textContent = 'Hold the phone a hand’s length away – it reads by itself.';
+    $('camHint').textContent = 'Show the whole sticker, end to end. It reads by itself.';
     $('camVideo').play().catch(function () {});
     CAM.paused = false;
     startScanLoop();
@@ -3289,8 +3431,13 @@ function loadZXing() {
 async function decodeBarcode(file) {
 
   try {
-    await loadWasm();
+    await loadWasm().catch(function () {});
     var bmp = await createImageBitmap(file);
+    var gd = await getDetector();
+    var seen = gd ? goodReads(await gd.detect(bmp).then(biggestFirst).catch(function () { return []; })) : [];
+    if (seen.length) { if (bmp.close) bmp.close(); return seen[0].v; }
+    var quick = goodReads(await readFound(bmp, bmp.width, bmp.height, [0, 2.5, 'w', -2.5, 5]));
+    if (quick.length) { if (bmp.close) bmp.close(); return quick[0].v; }
     for (var i = 0; i < 6; i++) {
       var side = i % 2 === 1, am = [0, 2.5, 5][Math.floor(i / 2)];
       var cv = bandCanvas(bmp, bmp.width, bmp.height, side, 2400, false);
@@ -3601,6 +3748,7 @@ function auScan() {
   openCamera('scan', 'Scan Device ID').then(function (code) {
     CAM.accept = null;
     if (code === 'fallback') { auScanFile(); return; }
+    if (code === 'type') { auType(); return; }
     if (code) auGot(code, true);
   });
 }
@@ -3611,10 +3759,31 @@ function auScanFile() {
     if (!i.files || !i.files.length) return;
     toast('Reading the sticker…');
     decodeBarcode(i.files[0]).catch(function () { return null; }).then(function (code) {
-      if (code) auGot(code, true); else toast('Could not read it. Tap the item in the list and type the last 3 digits.');
+      if (code) auGot(code, true); else { toast('Could not read it. Type the number.'); auType(); }
     });
   };
   i.click();
+}
+
+/* scan did not work → pick the first letters, type the last 3 digits */
+function auType() {
+  var kinds = [['DP', 'DF'], ['CH', 'CH2'], ['VC', 'VC'], ['MW', 'MW'], ['GR', 'MG'], ['IN', 'IND']], full = !idStart('MW', S.outlet);
+  ask('Type the Device ID', full ? '<div class="bc" style="margin-bottom:14px"><input id="auTy" placeholder="MW-BSK01BLR19-001" autocapitalize="characters"></div>'
+    : '<p>Tap the first letters on the sticker, then type its last 3 digits.</p><div class="chips" id="auKinds">' +
+      kinds.map(function (k) { return '<button type="button" class="chip" data-s="' + esc(idStart(k[1], S.outlet)) + '">' + k[0] + '</button>'; }).join('') +
+      '</div><div class="l3r" style="margin:12px 0 14px"><code id="auStart">…</code><input id="auTy" type="tel" inputmode="numeric" maxlength="3" placeholder="001" aria-label="Last 3 digits"></div>',
+    [{ t: 'Continue', v: 'y' }, { t: '↻ Scan again', v: 'scan', cls: 'sec' }]).then(function (v) {
+      if (v === 'scan') { auScan(); return; }
+      var t = $('auTy').value.trim(), s = full ? '' : ($('auStart').dataset.s || '');
+      if (full ? !validCode(cleanCode(t)) : !s || !/^\d{3}$/.test(t)) { toast(full ? 'Type the full number on the sticker' : 'Tap the letters and type 3 digits'); auType(); return; }
+      auGot(s + t, false);
+    });
+  if (!full) $('auKinds').querySelectorAll('.chip').forEach(function (b) {
+    b.onclick = function () {
+      $('auKinds').querySelectorAll('.chip').forEach(function (z) { z.classList.toggle('on', z === b); });
+      $('auStart').textContent = $('auStart').dataset.s = b.dataset.s; $('auTy').focus();
+    };
+  });
 }
 
 function auKnown(code) {
@@ -3630,14 +3799,14 @@ function auGot(code, scanned) {
   var old = auChecked(code);
   if (old) { toast('Already checked. You can correct it here.'); auEdit(old); return; }
   var x = auKnown(code);
-  if (x) { auNew({ itemId: x.itemId, assetId: x.assetId, deviceId: x.deviceId, scanned: scanned, last: x.condition }); return; }
+  if (x) { auNew({ itemId: x.itemId, assetId: x.assetId, deviceId: x.deviceId, scanned: scanned, label: 'Labelled', last: x.condition }); return; }
 
   var p = parseId(code);
   var go = function () {
     var cand = p ? CONFIG.catalog.filter(function (i) { return ID_PREFIX[i.id] === p.prefix; }) : [];
     var iss = (A.st.issuedLeft || []).filter(function (l) { return idKey(l.deviceId) === idKey(code); })[0];
     var byName = iss && CONFIG.catalog.filter(function (i) { return idKey(i.name) === idKey(iss.name) || idKey(i.short) === idKey(iss.name); })[0];
-    auNew({ itemId: byName ? byName.id : cand.length === 1 ? cand[0].id : '', deviceId: code, scanned: scanned, cand: cand.map(function (i) { return i.id; }) });
+    auNew({ itemId: byName ? byName.id : cand.length === 1 ? cand[0].id : '', deviceId: code, scanned: scanned, label: 'Labelled', cand: cand.map(function (i) { return i.id; }) });
   };
   if (p && p.place && p.place !== S.outlet) {
     ask('This sticker belongs to ' + p.place, '<p><span class="au-id">' + esc(code) + '</span></p><p>You are auditing <b>' + esc(S.outlet) + '</b>. If the unit is really here, continue. Your manager will see it.</p>',
@@ -3766,7 +3935,7 @@ function auForm() {
         f.deviceId = code; f.scanned = true; auForm();
       };
       if (!camOK()) { toast('Type the last 3 digits below.'); return; }
-      openCamera('scan', 'Scan Device ID').then(function (code) { if (code && code !== 'fallback') use(code); });
+      openCamera('scan', 'Scan Device ID').then(function (code) { var l = $('auForm').querySelector('.l3r input'); if (code === 'type' || code === 'fallback') { (l || inp).focus(); return; } if (code) use(code); });
     };
     row.appendChild(inp); row.appendChild(sc); fd.appendChild(row);
     var msg = el('div', 'msg'); fd.appendChild(msg);
