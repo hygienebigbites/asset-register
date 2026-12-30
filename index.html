@@ -1056,7 +1056,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-30.3';
+var APP_VERSION = '2026-12-30.4';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -2109,7 +2109,7 @@ async function changeUnits(delta) {
 function missing(u, it) {
 
   var m = [];
-  if (CONFIG.barcodeRequired && !u.noSticker && !validCode(cleanCode(u.barcode))) m.push('barcode');
+  if (!u.noSticker && (CONFIG.barcodeRequired && !validCode(cleanCode(u.barcode)) || wrongItem(u.barcode, it.id))) m.push('barcode');
   if (it.kind === 'equipment' && isEmpty(u.brand)) m.push('brand');
   if (isEmpty(u.condition)) m.push('condition');
   if (isEmpty(u.usage)) m.push('usage');
@@ -2300,7 +2300,7 @@ function renderUnitForm(it, u, copiedNow) {
     bcMsg.textContent = !u.barcode ? ''
       : !validCode(cleanCode(u.barcode)) ? 'Use only letters, numbers and - / . (at least 4 characters).'
       : parseId(u.barcode) && parseId(u.barcode).place && parseId(u.barcode).place !== G.outlet ? '⚠ This sticker belongs to ' + parseId(u.barcode).place + ', not ' + G.outlet + '.'
-      : wrongItem(u.barcode, G.itemId) ? '⚠ This sticker is for a ' + wrongItem(u.barcode, G.itemId) + '. You are registering a ' + ITEMS[G.itemId].name + '.'
+      : wrongItem(u.barcode, G.itemId) ? '⚠ This sticker is for a ' + wrongItem(u.barcode, G.itemId) + ', but you are registering a ' + ITEMS[G.itemId].name + '. Scan the right sticker, or register this unit under ' + wrongItem(u.barcode, G.itemId) + '.'
       : unknownStart(u.barcode) ? '⚠ No sticker starts with ' + unknownStart(u.barcode) + '. Compare it with the sticker.'
       : !isHybbSticker(cleanCode(u.barcode)) ? '⚠ Not the usual format (like MCRW1010 or CH-CMP01CHN10-005) – check the sticker again.'
       : oldHere(u.barcode) ? '⚠ This is an old sticker. Put the new one (like MCRW1010) and scan it.'
@@ -4037,7 +4037,7 @@ function applyBarcode(u, code) {
   saveDraftNow();
   renderUnitForm(ITEMS[G.itemId], u, false);
   var m2 = $('bcMsg');
-  if (m2) { var wi = wrongItem(code, G.itemId); m2.className = wi ? 'msg bad' : 'msg ok'; m2.textContent = wi ? '⚠ ' + code + ' is a sticker for a ' + wi + '. Check that this is the right unit.' : '✓ Scanned ' + code; }
+  if (m2) { var wi = wrongItem(code, G.itemId); m2.className = wi ? 'msg bad' : 'msg ok'; m2.textContent = wi ? '⚠ ' + code + ' is a ' + wi + ' sticker, but you are registering a ' + ITEMS[G.itemId].name + '. Scan the right sticker, or register this unit under ' + wi + '.' : '✓ Scanned ' + code; }
 
 }
 
@@ -4340,7 +4340,7 @@ function auGot(code, scanned, oldOk, want) {
     return;
   }
   var swap = A.swap; A.swap = null;
-  if (x) { auNew({ itemId: x.itemId, assetId: x.assetId, deviceId: x.deviceId, scanned: scanned, label: 'Labelled', last: x.condition, want: want }); return; }
+  if (x) { auNew({ itemId: wrongItem(code, x.itemId) ? newId(code).item : x.itemId, assetId: x.assetId, deviceId: x.deviceId, scanned: scanned, label: 'Labelled', last: x.condition, want: want }); return; }
   // the new sticker of the unit whose old sticker was just scanned
   if (swap && newId(code) && newId(code).item === swap.itemId) { auNew({ itemId: swap.itemId, assetId: swap.assetId, deviceId: code, scanned: scanned, label: 'Labelled', last: swap.last }); return; }
 
@@ -4427,7 +4427,7 @@ function auMissing(f) {
   var m = [];
   if (!f.itemId) m.push('item');
   if (!f.label) m.push('label');
-  if (f.label === 'Labelled' && !validCode(cleanCode(f.deviceId))) m.push('device');
+  if (f.label === 'Labelled' && (!validCode(cleanCode(f.deviceId)) || wrongItem(f.deviceId, f.itemId))) m.push('device');
   if (!f.usage) m.push('usage');
   if (!f.condition) m.push('condition');
   if (f.condition && auColour(f.condition) !== 'Green' && !f.remarks.trim()) m.push('remarks');
@@ -4500,7 +4500,7 @@ function auForm() {
       if (!validCode(code)) { msg.className = 'msg bad'; msg.textContent = 'Not a Device ID yet.'; }
       else if (dup && dup.uid !== f.uid) { msg.className = 'msg bad'; msg.textContent = 'Already checked this month for another unit.'; }
       else if (p && p.place && p.place !== S.outlet) { msg.className = 'msg bad'; msg.textContent = 'This sticker belongs to ' + p.place + '.'; }
-      else if (wrongItem(code, f.itemId)) { msg.className = 'msg bad'; msg.textContent = '⚠ This sticker is for a ' + wrongItem(code, f.itemId) + '. Check the asset name.'; }
+      else if (wrongItem(code, f.itemId)) { msg.className = 'msg bad'; msg.textContent = '⚠ This is a ' + wrongItem(code, f.itemId) + ' sticker. Change the asset name to match. If the unit is not a ' + wrongItem(code, f.itemId) + ', the sticker is wrong: scan the right one or tap No sticker.'; }
       else if (unknownStart(code)) { msg.className = 'msg bad'; msg.textContent = '⚠ No sticker starts with ' + unknownStart(code) + '. Compare it with the sticker.'; }
       else if (f.scanned) { msg.className = 'msg ok'; msg.textContent = '✓ Scanned'; }
       else if (!isHybbSticker(code)) { msg.className = 'msg bad'; msg.textContent = 'Not our usual format. Compare it with the sticker.'; }
@@ -4602,7 +4602,7 @@ function auSave(next) {
     auForm();
     var first = $('auForm').querySelector('.f.err');
     if (first) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    toast(m[0] === 'photo' ? 'Take the photo' : 'Fill the fields marked in red');
+    toast(f.itemId && f.label === 'Labelled' && wrongItem(f.deviceId, f.itemId) ? 'The sticker and the asset name do not match' : m[0] === 'photo' ? 'Take the photo' : 'Fill the fields marked in red');
     return;
   }
   var code = cleanCode(f.deviceId), dup = code && auChecked(code);
