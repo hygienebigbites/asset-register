@@ -536,6 +536,8 @@
     #oq { width: 100%; font-size: 17px; padding: 12px; border: 2px solid var(--ink); border-radius: 10px; }
     .olist { max-height: 52vh; overflow-y: auto; margin: 10px 0 12px; } .oh { font-size: 11.5px; font-weight: bold; color: var(--muted); text-transform: uppercase; padding: 8px 4px 4px; }
     .oi { display: block; width: 100%; text-align: left; font: inherit; font-size: 16px; padding: 13px 10px; background: none; border: none; border-bottom: 1px solid var(--line); color: var(--ink); cursor: pointer; } .oi.on { background: var(--okbg); font-weight: bold; }
+    .loadbox { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 28px 16px; text-align: center; line-height: 1.6; } .loadbox.bad { border: 2px solid #b91c1c; color: #991b1b; } .loadbox .btn { margin-top: 14px; width: 100%; }
+    @media (max-width: 345px) { .tab { font-size: 11px; padding-left: 0; padding-right: 0; } .tab-dash { padding: 0 6px; } }
 
   </style>
 
@@ -1095,7 +1097,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-30.11';
+var APP_VERSION = '2026-12-30.13';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -1246,14 +1248,14 @@ function start() {
    OUTLET LOAD
 ========================================= */
 
+var LOADSEQ = 0, SAVING = false;
 var LOADID = uid();        // changes when the totals are read from the sheet again
 function loadOutlet() {
 
   S.outlet = $('outlet').value;
   S.saved = {}; S.registered = {}; S.away = {}; S.recount = {}; S.drafts = []; S.unlocked = {}; S.lastUpdate = null;
 
-  var local = S.outlet ? store.get('kap_counts_' + S.outlet) : '';
-  S.counts = local ? JSON.parse(local) : {};
+  S.counts = {}; S.edits = readEdits(); S.loaded = false; LOADSEQ++;
 
   $('topSub').textContent = S.outlet ? 'Outlet ' + S.outlet : 'Select outlet to start';
   loadAudit(); loadUnits(); loadPeers();
@@ -1282,7 +1284,7 @@ function loadOutlet() {
     S.loading = false;
 
     if (!r || !r.success) {
-      toast('Could not load saved data. You can still continue.');
+      toast('The saved count could not be loaded.');
       renderAll();
       return;
     }
@@ -1295,7 +1297,9 @@ function loadOutlet() {
     S.lastUpdate = r.lastUpdate || null;
 
     // no unsaved local count → start from the saved one
-    if (!local) S.counts = Object.assign({}, S.saved);
+    S.counts = Object.assign({}, S.saved);
+    S.loaded = true;
+    applyEdits();
 
     // the count can never be lower than what is already registered (incl. away for repair)
     CONFIG.catalog.forEach(function (it) {
@@ -1312,7 +1316,7 @@ function loadOutlet() {
   }).catch(function () {
     if (S.outlet !== outlet) return;
     S.loading = false;
-    toast('Network problem. Counts are kept on this phone.');
+    toast('No internet. Your changes are kept on this phone.');
     renderAll();
   });
 
@@ -1469,7 +1473,11 @@ function renderBottom() {
     btn.onclick = dirty || !t.saved ? saveCount
       : opened ? function () { S.unlocked = {}; renderAll(); }
       : function () { showTab('reg'); };
-    btn.disabled = S.loading || (!t.counted && !t.saved);
+    btn.disabled = S.loading || (S.loaded && !t.counted && !t.saved);
+    if (S.outlet && !S.loaded) {
+      info.innerHTML = S.loading ? '<b>Loading…</b>Reading the saved count' : '<b class="redtx">Count not loaded</b>Check the internet';
+      btn.textContent = S.loading ? 'Loading…' : 'Try again'; btn.onclick = loadOutlet;
+    } else if (!S.outlet) btn.disabled = true;
     return;
 
   }
@@ -1641,7 +1649,6 @@ function reviewCount() {
       yes.className = odd ? 'btn sec' : 'btn'; back.className = odd ? 'btn' : 'btn sec';
       box.insertBefore(odd ? back : yes, box.firstChild);
       yes.textContent = odd ? 'I counted again, it is right. Save' : left ? 'Yes, we don\'t have these – Save' : 'Yes, correct – Save';
-      store.set('kap_counts_' + S.outlet, JSON.stringify(S.counts));
     }
 
     $('modal').classList.remove('mtop');
@@ -1664,7 +1671,7 @@ function reviewCount() {
         var plus = el('button', '', '+'); plus.type = 'button';
         function set(x) {
           x = Math.max(0, Math.min(999, x || 0));
-          S.counts[it.id] = x;
+          S.counts[it.id] = x; keepEdit(it.id);
           input.value = String(x);
           c.classList.toggle('added', x > 0);
           refresh();
@@ -1750,6 +1757,15 @@ function renderCount() {
 
   var wrap = $('countGroups');
   wrap.innerHTML = '';
+
+  // nobody can count on a screen that has not loaded the saved numbers
+  if (S.outlet && !S.loaded) {
+    $('countTip').classList.add('hide');
+    var w = el('div', 'loadbox' + (S.loading ? '' : ' bad'), S.loading ? '<b>Loading the saved count…</b><br>Please wait a few seconds.' : '<b>The saved count could not be loaded.</b><br>Check the internet, then tap Try again.');
+    if (!S.loading) { var tb = el('button', 'btn', 'Try again'); tb.type = 'button'; tb.onclick = loadOutlet; w.appendChild(tb); }
+    wrap.appendChild(w);
+    return;
+  }
 
   var saved = anySaved();
   $('countTip').classList.toggle('hide', saved);
@@ -1853,7 +1869,7 @@ function countCard(it) {
     var tag = c.querySelector('.chgtag');
     if (tag) tag.style.display = svx !== undefined && x !== svx ? '' : 'none';
     paintSavedHead();
-    store.set('kap_counts_' + S.outlet, JSON.stringify(S.counts));
+    keepEdit(it.id);
     paintOdd();
     updateGroupTotals();
     renderBottom();
@@ -1902,11 +1918,31 @@ function updateGroupTotals() {
 async function saveCount() {
 
   if (!checkWho()) return;
+  if (!S.loaded) { loadOutlet(); return; }
 
   var t = totals();
   if (!t.counted) { toast('Tap + on the items you have'); return; }
 
+  if (SAVING) return;
+  var outlet = S.outlet, seq = LOADSEQ;
+  var same = function () {
+    if (S.outlet === outlet && LOADSEQ === seq && S.loaded) return true;
+    toast('The count was loaded again. Please check it and save again.');
+    renderAll();
+    return false;
+  };
   if ((await reviewCount()) !== 'save') return;
+  if (!same()) return;
+
+  // many items going to 0 at once is almost always a mistake
+  var gone = CONFIG.catalog.filter(function (it) { return n(S.saved[it.id]) > 0 && !n(S.counts[it.id]); });
+  if (gone.length >= 3 && LOADSEQ === seq && (await askRed(gone.length + ' ITEMS WILL BECOME 0', '<p>You had these before:</p><p><b>' + gone.map(function (i) { return esc(nameOf(i)) + ' ' + S.saved[i.id]; }).join(', ') + '</b></p><p>Are they really not in the kitchen any more?</p>',
+    [{ t: 'No, put the old numbers back', v: 'old' }, { t: 'Yes, all ' + gone.length + ' are gone. Save', v: 'yes', cls: 'sec' }])) !== 'yes') {
+    gone.forEach(function (i) { S.counts[i.id] = n(S.saved[i.id]); keepEdit(i.id); });
+    renderAll(); toast('Old numbers are back. Check and save again.');
+    return;
+  }
+  if (!same()) return;
 
   // after the review (staff may have added missed items there).
   // 0s are sent too: they record "checked, we have none".
@@ -1919,21 +1955,35 @@ async function saveCount() {
   var btn = $('bBtn');
   btn.disabled = true;
   btn.textContent = 'Saving…';
+  SAVING = true;
+  var base = {};                                                  // the saved numbers this count was based on
+  Object.keys(changed).forEach(function (c) { base[c] = S.saved[c] === undefined ? null : n(S.saved[c]); });
 
   try {
     var r = await callServer('saveCounts', {
-      outlet: S.outlet, collectedBy: S.name, mobile: S.mobile, counts: changed, confirm: confirmCodes
+      outlet: outlet, collectedBy: S.name, mobile: S.mobile, counts: changed, confirm: confirmCodes, zeroOk: gone.length >= 3, base: base
     });
+    if (r && r.conflict) {
+      SAVING = false;
+      if (S.outlet === outlet) loadOutlet();
+      askRed('COUNT CHANGED ON ANOTHER PHONE', '<p>Somebody else saved <b>' + esc(r.conflict.map(function (c) { return ITEMS[c] ? nameOf(ITEMS[c]) : c; }).join(', ')) + '</b> for ' + esc(outlet) + ' while you were counting.</p><p>Their numbers are loaded now. Your other changes are still here. Check the count and save again.</p>', [{ t: 'OK, check', v: '' }]);
+      return;
+    }
     if (!r || !r.success) throw new Error((r && r.message) || 'Unable to save.');
+    SAVING = false;
+    store.del('kap_edits_' + outlet);
+    if (S.outlet !== outlet) { toast('✓ Count of ' + outlet + ' saved.'); return; }
+    if (LOADSEQ !== seq) { loadOutlet(); toast('✓ Count saved.'); return; }
     Object.keys(changed).forEach(function (c) { S.saved[c] = changed[c]; });
     S.recount = {};
     S.unlocked = {};
     S.lastUpdate = { by: S.name, on: new Date().toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit' }) };
-    store.del('kap_counts_' + S.outlet);
+    S.edits = {}; CONFIG.catalog.forEach(function (it) { keepEdit(it.id); });      // a number changed while saving stays as a change
     toast('✓ Count saved. Now register each item.');
     renderAll();
     showTab('reg');
   } catch (e) {
+    SAVING = false;
     toast('Not saved: ' + (e.message || e) + ' — try again');
     renderBottom();
   }
@@ -5283,6 +5333,39 @@ function pickOutlet() {
   paint();
   var on = box.querySelector('.on'); if (on) box.scrollTop = on.offsetTop - box.offsetTop - 80;
 }
+
+/* =========================================
+   COUNT CHANGES KEPT ON THIS PHONE
+   Only the items that were changed are kept, each with the saved number it was based on.
+   The screen is always: saved count from the sheet + these changes.
+========================================= */
+
+function readEdits() {
+  if (!S.outlet) return {};
+  try { return JSON.parse(store.get('kap_edits_' + S.outlet) || '{}') || {}; } catch (e) { return {}; }
+}
+function keepEdit(id) {
+  if (!S.outlet || !S.loaded) return;
+  var sv = S.saved[id];
+  if (sv !== undefined && n(S.counts[id]) === n(sv)) delete S.edits[id];
+  else S.edits[id] = { v: n(S.counts[id]), b: sv === undefined ? null : n(sv) };
+  if (Object.keys(S.edits).length) store.set('kap_edits_' + S.outlet, JSON.stringify(S.edits)); else store.del('kap_edits_' + S.outlet);
+}
+/* after the saved count arrived */
+function applyEdits() {
+  // old app versions kept a full or half copy: use it only for an outlet that was never counted
+  var key = 'kap_counts_' + S.outlet, old = store.get(key);
+  if (old) {
+    if (!Object.keys(S.saved).length) try { var o = JSON.parse(old); Object.keys(o).forEach(function (id) { if (n(o[id]) && !S.edits[id]) S.edits[id] = { v: n(o[id]), b: null }; }); } catch (e) {}
+    store.del(key);
+  }
+  Object.keys(S.edits).forEach(function (id) {
+    var e = S.edits[id], sv = S.saved[id] === undefined ? null : n(S.saved[id]);
+    if (!ITEMS[id] || e.b !== sv) { delete S.edits[id]; return; }        // somebody saved this item in the meantime
+    S.counts[id] = e.v;
+  });
+}
+window.addEventListener('online', function () { if (S.outlet && !S.loaded && !S.loading) loadOutlet(); });
 
 
 
