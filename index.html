@@ -513,6 +513,17 @@
     .ucard.redc { border: 2px solid #b91c1c; background: #fff1f1; } .ucard.redc .uh .au-id { color: #b91c1c; }
     .st.redt { background: #b91c1c; color: #fff; } .uid.warn { background: #b91c1c; color: #fff; }
 
+    /* ---------- counts that are very different from other outlets ---------- */
+    .cc.odd, .cc.saved.odd, .cc.saved.none.odd { background: #fef2f2; border-color: #b91c1c; box-shadow: 0 0 0 2px #b91c1c inset !important; }
+    .cc.odd .cval, .cc.saved.none.odd .cval, .cc.odd .step input { color: #b91c1c; } .cc.odd .ctick { background: #b91c1c; } .cc.saved.none.odd .cimg { opacity: 1; } .cc.saved.none.odd .cname { color: var(--ink); }
+    .oddbox { margin-top: 6px; background: #b91c1c; color: #fff; border-radius: 8px; padding: 7px 8px; text-align: center; font-size: 12px; line-height: 1.35; } .oddbox b, .oddbox span { display: block; } .oddbox b { font-size: 13.5px; }
+    .oddbox button { margin-top: 6px; width: 100%; background: #fff; color: #b91c1c; border: none; border-radius: 6px; padding: 8px 4px; font-size: 12.5px; font-weight: bold; }
+    .oddok { margin-top: 6px; text-align: center; font-size: 12px; color: var(--muted); }
+    .oddnote { background: #b91c1c; color: #fff; border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.45; margin-bottom: 12px; }
+    .rv-row.oddr { background: #fee2e2; color: #991b1b; font-weight: bold; } .rv-row.oddr small { font-weight: normal; }
+    .zero-item.odd0 { border: 2px solid #b91c1c; background: #fef2f2; } .zero-item.odd0 em { color: #b91c1c; font-weight: bold; } .zero-item.odd0.added { border-color: var(--ok); background: var(--okbg); }
+    .dlg.red > p { padding-left: 16px !important; padding-right: 16px !important; } .dlg.red > .zero-box { margin: 0 16px 12px; padding: 10px; }
+
   </style>
 
 </head>
@@ -1071,7 +1082,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-30.7';
+var APP_VERSION = '2026-12-30.8';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -1229,7 +1240,7 @@ function loadOutlet() {
   S.counts = local ? JSON.parse(local) : {};
 
   $('topSub').textContent = S.outlet ? 'Outlet ' + S.outlet : 'Select outlet to start';
-  loadAudit(); loadUnits();
+  loadAudit(); loadUnits(); loadPeers();
   if (!APP.API_URL && S.outlet) $('topSub').textContent = S.outlet + ' · saved on this phone';
 
   if (!S.outlet) { renderAll(); return; }
@@ -1573,6 +1584,8 @@ function reviewCount() {
     var d = $('dlg');
     // items at 0 when the review opened — they stay in place while staff edit them
     var zeros = CONFIG.catalog.filter(function (it) { return !n(S.counts[it.id]); });
+    var zwhy = function (it) { return savedVal(it.id) ? 'You had ' + savedVal(it.id) + ' before' : peerWhy(it.id, 0); };
+    zeros.sort(function (a, b) { return (zwhy(b) ? 1 : 0) - (zwhy(a) ? 1 : 0); });
 
     function counted() {
       var rows = '', big = false;
@@ -1582,10 +1595,10 @@ function reviewCount() {
         rows += '<div class="rv-h">' + esc(g) + '</div>';
         items.forEach(function (it) {
           var v = n(S.counts[it.id]);
-          var isBig = v >= 10;
+          var why = oddCount(it.id), isBig = !why && !PEER && v >= 10;
           if (isBig) big = true;
-          rows += '<div class="rv-row' + (isBig ? ' big' : '') + '"><span>' + esc(nameOf(it)) +
-            (isBig ? ' <span class="hint">– please re-check</span>' : '') + '</span><b>' + v + '</b></div>';
+          rows += '<div class="rv-row' + (why ? ' oddr' : isBig ? ' big' : '') + '"><span>' + esc(nameOf(it)) +
+            (why ? '<br><small>✕ ' + esc(why) + '. Count again</small>' : isBig ? ' <span class="hint">– please re-check</span>' : '') + '</span><b>' + v + '</b></div>';
         });
       });
       return (rows ? '<div class="rv" style="max-height:24vh">' + rows + '</div>' : '') +
@@ -1600,7 +1613,12 @@ function reviewCount() {
       $('zeroH').innerHTML = left
         ? '⚠ Counted as 0 (' + left + '). <b>Are you sure you don\'t have these items?</b><br><span class="hint">Found one? Enter the number here.</span>'
         : '✓ All items have a count now.';
-      yes.textContent = left ? 'Yes, we don\'t have these – Save' : 'Yes, correct – Save';
+      var odd = oddItems().length;
+      $('dlg').classList.toggle('red', odd > 0);
+      $('dlg').querySelector('h4').textContent = odd ? odd + ' COUNT' + (odd > 1 ? 'S LOOK' : ' LOOKS') + ' WRONG' : 'Save count – ' + S.outlet;
+      yes.className = odd ? 'btn sec' : 'btn'; back.className = odd ? 'btn' : 'btn sec';
+      box.insertBefore(odd ? back : yes, box.firstChild);
+      yes.textContent = odd ? 'I counted again, it is right. Save' : left ? 'Yes, we don\'t have these – Save' : 'Yes, correct – Save';
       store.set('kap_counts_' + S.outlet, JSON.stringify(S.counts));
     }
 
@@ -1612,10 +1630,10 @@ function reviewCount() {
       z.appendChild(el('div', 'zero-h')).id = 'zeroH';
       var grid = el('div', 'zero-grid');
       zeros.forEach(function (it) {
-        var usual = USUAL_ITEMS.indexOf(it.id) > -1;
-        var c = el('div', 'zero-item' + (usual ? ' usual' : ''),
+        var why0 = zwhy(it), usual = !!why0 || USUAL_ITEMS.indexOf(it.id) > -1;
+        var c = el('div', 'zero-item' + (usual ? ' usual' : '') + (why0 ? ' odd0' : ''),
           '<div class="zi-top"><div class="zi-img">' + imgHtml(it) + '</div><span>' + esc(nameOf(it)) +
-          (usual ? '<em>Most outlets have this</em>' : '') + '</span></div>');
+          (usual ? '<em>' + (why0 ? '✕ ' + esc(why0) : 'Most outlets have this') + '</em>' : '') + '</span></div>');
         var st = el('div', 'step zi-step');
         var minus = el('button', '', '−'); minus.type = 'button';
         var input = document.createElement('input');
@@ -1643,7 +1661,7 @@ function reviewCount() {
     var box = el('div', 'btns');
     var yes = el('button', 'btn', '');
     yes.type = 'button';
-    yes.onclick = function () { $('modal').classList.remove('open'); renderCount(); renderBottom(); resolve('save'); };
+    yes.onclick = function () { oddItems().forEach(function (i) { store.set(sureKey(i.id), String(n(S.counts[i.id]))); }); $('modal').classList.remove('open'); renderCount(); renderBottom(); resolve('save'); };
     var back = el('button', 'btn sec', '← Go back and check');
     back.type = 'button';
     back.onclick = function () { $('modal').classList.remove('open'); renderCount(); renderBottom(); resolve(''); };
@@ -1653,6 +1671,7 @@ function reviewCount() {
     if (!zeros.length) d.appendChild(el('div', 'hide')).id = 'zeroH';
     refresh();
     $('modal').classList.add('open');
+    if (oddItems().length) alarm();
 
   });
 
@@ -1725,6 +1744,8 @@ function renderCount() {
       '.<br>Count these again carefully, correct the number if needed, then tap <b>Save Count</b>.'));
   }
 
+  var on1 = el('div', ''); on1.id = 'oddNote'; wrap.appendChild(on1);
+
   CONFIG.groups.forEach(function (g, gi) {
 
     var items = CONFIG.catalog.filter(function (i) { return i.group === g; });
@@ -1745,6 +1766,14 @@ function renderCount() {
 
   });
 
+  paintOddNote();
+
+}
+function paintOddNote() {
+  var b = $('oddNote'); if (!b) return;
+  var l = S.outlet && !S.loading ? oddItems() : [];
+  b.innerHTML = l.length ? '<div class="oddnote"><b>✕ ' + l.length + ' count' + (l.length > 1 ? 's look' : ' looks') + ' wrong:</b> ' + l.map(function (i) { return esc(nameOf(i)); }).join(', ') +
+    '.<br>Go to each red item and count it again. Count everything you have, also items without a sticker.</div>' : '';
 }
 
 function countCard(it) {
@@ -1767,6 +1796,8 @@ function countCard(it) {
     var ed = el('button', 'cedit', '✏️ Edit');
     ed.type = 'button';
     ed.onclick = function () { S.unlocked[it.id] = true; renderCount(); renderBottom(); };
+    var ob = oddBox(it, renderCount);
+    if (ob) { g.insertBefore(ob, null); if (oddCount(it.id)) { g.classList.add('odd'); var tk = g.querySelector('.ctick'); if (tk) tk.textContent = '!'; } }
     g.appendChild(ed);
     return g;
   }
@@ -1800,6 +1831,7 @@ function countCard(it) {
     if (tag) tag.style.display = svx !== undefined && x !== svx ? '' : 'none';
     paintSavedHead();
     store.set('kap_counts_' + S.outlet, JSON.stringify(S.counts));
+    paintOdd();
     updateGroupTotals();
     renderBottom();
   }
@@ -1820,6 +1852,14 @@ function countCard(it) {
   c.appendChild(st);
 
   if (it.note) c.appendChild(el('div', 'cnote', esc(it.note)));
+
+  function paintOdd() {
+    var o = c.querySelector('.oddbox,.oddok'); if (o) o.remove();
+    var b = oddBox(it, paintOdd); if (b) c.appendChild(b);
+    c.classList.toggle('odd', !!oddCount(it.id));
+    paintOddNote();
+  }
+  paintOdd();
 
   return c;
 
@@ -5024,6 +5064,69 @@ function wantBox(on, onChange) {
   c.appendChild(i); c.appendChild(document.createTextNode('Request a sticker for this unit'));
   return c;
 }
+
+/* =========================================
+   COUNT CHECK ON THE CARD
+   Same rule as "Count check" in the manager dashboard: a count that is very different
+   from the other outlets is red while staff are still in front of the item.
+========================================= */
+
+var PEER = null;                                                  // { base: {code: {m, lo, hi, have}}, ok: {'outlet|code': count}, at, store: [..] }
+function loadPeers() {
+  try { PEER = PEER || JSON.parse(store.get('kap_peer') || 'null'); } catch (e) {}
+  if (!APP.API_URL || (PEER && Date.now() - PEER.at < 3600000)) return;
+  fetch(APP.API_URL + '?action=dashboard').then(function (r) { return r.json(); }).then(function (D) {
+    if (!D || !D.success || !D.counts) return;
+    var sorted = function (a) { return a.slice().sort(function (x, y) { return x - y; }); };
+    var q = function (b, p) { return b[Math.min(b.length - 1, Math.max(0, Math.round(p * (b.length - 1))))]; };
+    var base = {}, ok = {};
+    D.catalog.forEach(function (it) {
+      var b = sorted(D.outlets.map(function (l) { return (D.counts[l] || {})[it.id]; }).filter(function (v) { return v !== undefined; }));
+      if (b.length < 4) return;
+      var h = Math.floor(b.length / 2);
+      base[it.id] = { m: b.length % 2 ? b[h] : (b[h - 1] + b[h]) / 2, lo: q(b, 0.25), hi: q(b, 0.75), have: b.filter(function (v) { return v > 0; }).length / b.length };
+    });
+    Object.keys(D.validations || {}).forEach(function (k) { var v = D.validations[k]; if (v.decision === 'OK') ok[k] = n(v.count); });
+    PEER = { base: base, ok: ok, store: D.locations || [], at: Date.now() };
+    store.set('kap_peer', JSON.stringify(PEER));
+    if (!G && !$('modal').classList.contains('open') && !(document.activeElement && document.activeElement.type === 'number')) renderCount();
+  }).catch(function () {});
+}
+
+/* '' or why this count needs a second look */
+function peerWhy(id, v) {
+  var b = PEER && PEER.base[id], key = S.outlet + '|' + id;
+  if (!b || !S.outlet || PEER.store.indexOf(S.outlet) > -1 || PEER.ok[key] === v) return '';
+  var usual = 'Most outlets have ' + (b.lo === b.hi ? b.lo : b.lo + ' to ' + b.hi);
+  if (b.m >= 1 && v >= Math.max(2 * b.m, b.m + 2) && v >= b.hi + 2) return usual;
+  if (b.m === 0 && v >= 3) return 'Most outlets have none';
+  if (b.m >= 3 && v > 0 && v <= b.m / 2 && v < b.lo) return usual;
+  if (v === 0 && b.have >= 0.75 && b.m >= 1) return Math.round(b.have * 100) + '% of outlets have this';
+  return '';
+}
+function countWhy(id, v) {
+  var sv = savedVal(id);
+  if (sv !== undefined && v < sv && (v === 0 || sv - v >= 3 && v <= sv / 2)) return 'It was ' + sv + ' before';   // lowered a lot, or set to 0
+  if (v === 0 && sv === undefined) return '';                                                              // not counted yet
+  return peerWhy(id, v);
+}
+/* staff counted again and the number is right → calm colour on this phone; the manager still sees it */
+function sureKey(id) { return 'kap_sure_' + S.outlet + '|' + id; }
+function isSure(id, v) { return store.get(sureKey(id)) === String(v); }
+function oddCount(id) { var v = n(S.counts[id]), w = countWhy(id, v); return w && !isSure(id, v) ? w : ''; }
+
+function oddBox(it, repaint) {
+  var v = n(S.counts[it.id]), w = countWhy(it.id, v);
+  if (!w) return null;
+  if (isSure(it.id, v)) return el('div', 'oddok', '✓ You counted again');
+  var b = el('div', 'oddbox', '<b>' + (v ? 'Count again' : 'None? Check') + '</b><span>' + esc(w) + '</span>');
+  var y = el('button', '', v ? v + ' is right' : 'Yes, none');
+  y.type = 'button';
+  y.onclick = function (e) { e.stopPropagation(); store.set(sureKey(it.id), String(v)); repaint(); };
+  b.appendChild(y);
+  return b;
+}
+function oddItems() { return CONFIG.catalog.filter(function (it) { return oddCount(it.id); }); }
 
 
 
