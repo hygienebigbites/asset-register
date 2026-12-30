@@ -1082,7 +1082,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-30.8';
+var APP_VERSION = '2026-12-30.9';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -1231,6 +1231,7 @@ function start() {
    OUTLET LOAD
 ========================================= */
 
+var LOADID = uid();        // changes when the totals are read from the sheet again
 function loadOutlet() {
 
   S.outlet = $('outlet').value;
@@ -1273,6 +1274,7 @@ function loadOutlet() {
 
     S.saved = r.counts || {};
     S.registered = r.registered || {};
+    LOADID = uid();
     S.away = r.away || {};
     S.recount = r.recount || {};
     S.lastUpdate = r.lastUpdate || null;
@@ -2091,6 +2093,7 @@ async function openItem(itemId, more1) {
 function openDraft(d) {
   loadZXing().catch(function () {});   // scanner ready before the camera opens
   G = d;
+  G.sending = false;
   G.showErr = {};
   store.set('kap_open', draftKey(d.outlet, d.itemId));   // reopen here if the page reloads
   if (G.cur >= G.units.length) G.cur = 0;
@@ -4850,7 +4853,7 @@ function auSubmit(missing) {
 var U = { list: null, req: [], fresh: undefined };
 var LABEL_EXTRA = { WEIGH: 'Weighing Machine' };                  // gets a sticker, not in the asset list
 function labelItem(id) { return !!newStart(id) || !!LABEL_EXTRA[id]; }
-function isOldSticker(code) { return !!code && !newId(code) && /^(?:DP|CH|VC|MW|GR|IN)[A-Z]{3}.*\d{3}$/.test(idKey(code)); }
+function isOldSticker(code) { return !!code && !newId(code) && /^(?:(?:DP|CH|VC|MW|GR|IN)[A-Z]{3}.*|[A-Z]{2}[A-Z]{3}\d{2}(?:BLR|CHN)\d{0,2})\d{3}$/.test(idKey(code)); }
 /* did this outlet get new stickers? until the sheet answers: Bengaluru did, Chennai did not */
 function hasNewStickers() { return U.fresh !== undefined ? U.fresh : /\.BLR\d+$/.test(S.outlet || ''); }
 function oldHere(code) { return isOldSticker(code) && hasNewStickers(); }
@@ -5008,7 +5011,7 @@ function stickerFault(code, itemId) {
 
 /* example of the new sticker for this item; an old CH-… can be a 2 or a 4 door chiller */
 function newLook(code, itemId) {
-  var k = { DP: 'DPFR', VC: 'VCCL', MW: 'MCRW', GR: 'MXGR', IN: 'ISTV' }[idKey(code).slice(0, 2)];
+  var k = { DP: 'DPFR', VC: 'VCCL', MW: 'MCRW', GR: 'MXGR', IN: 'ISTV', FR: 'OLFR', BM: 'BNMR', KP: 'KOTP', KT: 'KOTP' }[idKey(code).slice(0, 2)];
   var st = newStart(itemId) || k;
   return st ? st + '1010' : 'CH2D1010 or CH4D1010';
 }
@@ -5182,11 +5185,13 @@ async function submitGroup() {
     [{ t: 'Yes, submit', v: 'go' }, { t: '← Back to check', v: '', cls: 'sec' }]);
   if (ok !== 'go') return;
 
+  if (!G || G.sending) return;
   var btn = $('fNext');
   btn.disabled = true;
   btn.textContent = 'Checking barcodes…';
 
   var group = G;
+  group.sending = true;
 
   try {
 
@@ -5233,6 +5238,7 @@ async function submitGroup() {
       }
 
       unit.savedId = r.id;
+      unit.load = LOADID;
       if (labelItem(group.itemId) && (unit.noSticker ? unit.want !== false : unit.want === true)) (group.reqs = group.reqs || []).push({ itemId: group.itemId, assetId: r.id, uid: unit.uid, reason: unit.noSticker ? 'No sticker' : 'Old sticker' });
       unit.photos = {};                       // free phone storage
       await DB.put(draftKey(group.outlet, group.itemId), group);
@@ -5242,7 +5248,9 @@ async function submitGroup() {
     // 5) all done
     if (group.reqs && group.reqs.length) sendRequest(group.reqs); else refreshUnits();
     var ids = group.units.map(function (x) { return x.savedId; });
-    S.registered[group.itemId] = n(S.registered[group.itemId]) + ids.length;
+    var add = group.units.filter(function (x) { return x.load === LOADID && !x.added; });      // others are already in the total from the sheet
+    add.forEach(function (x) { x.added = true; });
+    S.registered[group.itemId] = n(S.registered[group.itemId]) + add.length;
 
     var newCount = Math.max(n(S.saved[group.itemId]), have(group.itemId));
     if (newCount !== n(S.saved[group.itemId])) {
@@ -5277,6 +5285,7 @@ async function submitGroup() {
 
   } finally {
 
+    group.sending = false;
     if (G === group) {
       btn.disabled = false;
       var leftNow = group.units.filter(function (x) { return !x.savedId; }).length;
