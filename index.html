@@ -499,6 +499,20 @@
     .rqr button { width: 40px; height: 38px; border: 1px solid #d1d5db; background: #fff; border-radius: 10px; font-size: 20px; } .rqr b[id] { min-width: 20px; text-align: center; }
     .want { margin-top: 8px; font-weight: bold; }
 
+    /* ---------- wrong = red ---------- */
+    .dlg.red { border: 5px solid #b91c1c; border-bottom: none; padding: 0 0 calc(16px + env(safe-area-inset-bottom)); overflow: hidden; }
+    .dlg.red > h4 { background: #b91c1c; color: #fff; margin: 0 0 14px; padding: 16px; font-size: 20px; letter-spacing: .02em; }
+    .dlg.red > h4::before { content: '✕'; display: inline-block; width: 30px; height: 30px; line-height: 30px; margin-right: 10px; border-radius: 50%; background: #fff; color: #b91c1c; text-align: center; }
+    .dlg.red > div { padding: 0 16px; }
+    .dlg p.badid { font-family: "Courier New", monospace; font-weight: bold; font-size: 22px; color: #b91c1c; text-align: center; word-break: break-all; margin-bottom: 10px; }
+    .vs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+    .vs div { border-radius: 10px; padding: 10px; } .vs small { display: block; font-size: 12px; margin-bottom: 3px; } .vs b { font-size: 15.5px; overflow-wrap: anywhere; }
+    .vs .no { background: #fee2e2; color: #991b1b; } .vs .yes { background: #dcfce7; color: #166534; }
+    .msg.bad { background: #b91c1c; color: #fff; font-weight: bold; font-size: 14px; line-height: 1.4; border-radius: 8px; padding: 9px 11px; } .msg.bad:empty { display: none; }
+    .f:has(.msg.bad:not(:empty)) .bc input { border: 2px solid #b91c1c; background: #fff1f1; color: #b91c1c; }
+    .ucard.redc { border: 2px solid #b91c1c; background: #fff1f1; } .ucard.redc .uh .au-id { color: #b91c1c; }
+    .st.redt { background: #b91c1c; color: #fff; } .uid.warn { background: #b91c1c; color: #fff; }
+
   </style>
 
 </head>
@@ -939,6 +953,7 @@ function toast(text) {
 function ask(title, html, buttons) {
   return new Promise(function (resolve) {
     var d = $('dlg');
+    d.classList.remove('red');
     d.innerHTML = '<h4>' + esc(title) + '</h4>' + (html ? '<div>' + html + '</div>' : '');
     var box = el('div', 'btns');
     buttons.forEach(function (b) {
@@ -1056,7 +1071,7 @@ function draftHasData(d) {
    - mid-work only at a safe moment (not while saving, scanning or in a dialog)
    - work in progress is kept (drafts and counts are stored on the phone)
 ========================================= */
-var APP_VERSION = '2026-12-30.6';
+var APP_VERSION = '2026-12-30.7';
 var UPDATE_TO = '';
 
 function versionNum(v) {   // '2026-11-24.5' -> comparable number
@@ -2180,6 +2195,21 @@ function goUnit(i) {
 }
 
 function nextOrSubmit() {
+  // an old sticker number that was typed gets the same red warning as a scanned one
+  var cu = G && G.units[G.cur], cc = cu && !cu.noSticker ? cleanCode(cu.barcode) : '';
+  if (cc && !cu.savedId && stickerFault(cc, G.itemId)) {
+    var ft = stickerFault(cc, G.itemId);
+    askRed(ft.title, ft.html, [{ t: 'Correct it', v: '' }]).then(function () { var i = document.querySelector('#unitForm .bc input'); if (i) { i.scrollIntoView({ block: 'center' }); i.focus(); } });
+    return;
+  }
+  if (cc && !cu.savedId && oldHere(cc) && cu.oldOk !== cc) {
+    oldAlert(cc).then(function (v) {
+      if (v === 'again') { var sb = document.querySelector('#unitForm .bc .btn'); if (sb) sb.click(); return; }
+      if (v !== 'req' && v !== 'use') return;
+      cu.oldOk = cc; cu.want = v === 'req'; changed(); nextOrSubmit();
+    });
+    return;
+  }
 
   var it = ITEMS[G.itemId];
   var u = G.units[G.cur];
@@ -2303,8 +2333,9 @@ function renderUnitForm(it, u, copiedNow) {
       : wrongItem(u.barcode, G.itemId) ? '⚠ This sticker is for a ' + wrongItem(u.barcode, G.itemId) + ', but you are registering a ' + ITEMS[G.itemId].name + '. Scan the right sticker, or register this unit under ' + wrongItem(u.barcode, G.itemId) + '.'
       : unknownStart(u.barcode) ? '⚠ No sticker starts with ' + unknownStart(u.barcode) + '. ' + (newStart(G.itemId) ? 'This item starts with ' + newStart(G.itemId) + '. ' : '') + 'Correct the letters.'
       : !isHybbSticker(cleanCode(u.barcode)) ? '⚠ Not the usual format (like MCRW1010 or CH-CMP01CHN10-005) – check the sticker again.'
-      : oldHere(u.barcode) ? '⚠ This is an old sticker. Put the new one (like MCRW1010) and scan it.'
+      : oldHere(u.barcode) ? '✕ OLD STICKER. Put the new one (like MCRW1010) and scan it.'
       : 'Typed by hand – check it matches the sticker exactly.';
+    if (/^[⚠✕]/.test(bcMsg.textContent)) bcMsg.className = 'msg bad';
     changed();
   }, { placeholder: 'Stick sticker, then scan' });
   bcIn.disabled = u.noSticker;
@@ -3888,6 +3919,8 @@ function tuneCamera(stream) {
 }
 
 function showScanConfirm(code, format) {
+  // wrong or old sticker: straight to the red warning, there is nothing to confirm
+  if (!REPAIRED[code] && (oldHere(code) || stickerFault(code, scanItem()))) { CAM.paused = false; closeCamera(code); return; }
   $('camCode').textContent = code;
   var pid = parseId(code);
   $('camConfirm').querySelector('.cc-p').innerHTML = pid && pid.place && S.outlet && pid.place !== S.outlet
@@ -4021,6 +4054,13 @@ function applyBarcode(u, code) {
     return;
   }
 
+  var bad = stickerFault(code, G.itemId);
+  if (bad) {
+    askRed(bad.title, bad.html, [{ t: '📷 Scan again', v: 'again' }, { t: 'Close', v: '', cls: 'sec' }]).then(function (v) {
+      var sb = document.querySelector('#unitForm .bc .btn'); if (v === 'again' && sb) sb.click();
+    });
+    return;
+  }
   if (oldHere(code) && u.oldOk !== code) {
     oldAlert(code).then(function (v) {
       if (v === 'again') { var sb = document.querySelector('#unitForm .bc .btn'); if (sb) sb.click(); return; }
@@ -4333,7 +4373,7 @@ function auGot(code, scanned, oldOk, want) {
   if (old) { toast('Already checked. You can correct it here.'); auEdit(old); return; }
   var x = auKnown(code);
   if (oldHere(code) && !oldOk) {
-    oldAlert(code, x && x.assetId && unitAsked(x)).then(function (v) {
+    oldAlert(code, x && x.assetId && unitAsked(x), x && x.itemId).then(function (v) {
       if (v === 'again') { A.swap = x ? { itemId: x.itemId, assetId: x.assetId, last: x.condition } : null; auScan(); }
       else if (v === 'req') auGot(code, scanned, true, true);
       else if (v === 'use') auGot(code, scanned, true);
@@ -4353,14 +4393,14 @@ function auGot(code, scanned, oldOk, want) {
     auNew({ itemId: p && p.item ? p.item : byName ? byName.id : cand.length === 1 ? cand[0].id : '', deviceId: code, scanned: scanned, label: 'Labelled', want: want, cand: cand.map(function (i) { return i.id; }) });
   };
   if (p && p.place && p.place !== S.outlet) {
-    ask('This sticker belongs to ' + p.place, '<p><span class="au-id">' + esc(code) + '</span></p><p>You are auditing <b>' + esc(S.outlet) + '</b>. If the unit is really here, continue. Your manager will see it.</p>',
+    askRed('WRONG OUTLET', badCode(code) + versus('This sticker belongs to', p.place, 'You selected', S.outlet) + '<p>You are auditing <b>' + esc(S.outlet) + '</b>. If the unit is really here, continue. Your manager will see it.</p>',
       [{ t: 'The unit is here. Continue', v: 'go' }, { t: '↻ Scan again', v: 'again', cls: 'sec' }]).then(function (v) { if (v === 'go') go(); else auScan(); });
   } else if (unknownStart(code)) {
-    ask('Check the letters', '<p><span class="au-id">' + esc(code) + '</span></p><p>No sticker starts with <b>' + esc(unknownStart(code)) + '</b>. They start with ' + Object.keys(NEW_ID).join(', ') + '.</p>',
-      [{ t: '↻ Scan again', v: 'again' }, { t: 'Type it', v: 'type', cls: 'sec' }, { t: 'Cancel', v: '', cls: 'sec' }])
+    var bad = stickerFault(code, '');
+    askRed(bad.title, bad.html, [{ t: '↻ Scan again', v: 'again' }, { t: 'Type it', v: 'type', cls: 'sec' }, { t: 'Cancel', v: '', cls: 'sec' }])
       .then(function (v) { if (v === 'type') auType(); else if (v === 'again') auScan(); });
   } else if (!isHybbSticker(code)) {
-    ask('This does not look like our sticker', '<p><span class="au-id">' + esc(code) + '</span></p><p>It may be the maker\'s barcode. Our stickers look like <b>MCRW1010</b> or <b>' + esc(idStart('MW', S.outlet) || 'MW-BSK01BLR19-') + '001</b>.</p>',
+    askRed('NOT OUR STICKER', badCode(code) + '<p>It may be the maker\'s barcode. Our stickers look like <b>MCRW1010</b> or <b>' + esc(idStart('MW', S.outlet) || 'MW-BSK01BLR19-') + '001</b>.</p>',
       [{ t: '↻ Scan our sticker', v: 'again' }, { t: 'There is no HYBB sticker', v: 'none', cls: 'sec' }, { t: 'It is our sticker. Use it', v: 'go', cls: 'sec' }])
       .then(function (v) { if (v === 'go') go(); else if (v === 'none') auPickItem(); else auScan(); });
   } else go();
@@ -4486,6 +4526,7 @@ function auForm() {
         if (k && f.known && idKey(k.deviceId) !== idKey(f.known)) { toast('This is a different unit: ' + code); }
         if (k) { f.assetId = k.assetId; f.auto = false; f.itemId = k.itemId; }
         f.deviceId = code; f.scanned = true; auForm();
+        if (stickerFault(code, f.itemId) || oldHere(code)) alarm();
       };
       if (!camOK()) { toast('Type the digits below.'); return; }
       openCamera('scan', 'Scan Device ID').then(function (code) { var l = $('auForm').querySelector('.l3r input'); if (code === 'type' || code === 'fallback') { (l || inp).focus(); return; } if (code) use(code); });
@@ -4503,6 +4544,7 @@ function auForm() {
       else if (p && p.place && p.place !== S.outlet) { msg.className = 'msg bad'; msg.textContent = 'This sticker belongs to ' + p.place + '.'; }
       else if (wrongItem(code, f.itemId)) { msg.className = 'msg bad'; msg.textContent = '⚠ This is a ' + wrongItem(code, f.itemId) + ' sticker. Change the asset name to match. If the unit is not a ' + wrongItem(code, f.itemId) + ', the sticker is wrong: scan the right one or tap No sticker.'; }
       else if (unknownStart(code)) { msg.className = 'msg bad'; msg.textContent = '⚠ No sticker starts with ' + unknownStart(code) + '. Correct the letters.'; }
+      else if (oldHere(code)) { msg.className = 'msg bad'; msg.textContent = '✕ OLD STICKER. Put the new one (like MCRW1010) and scan it.'; }
       else if (f.scanned) { msg.className = 'msg ok'; msg.textContent = '✓ Scanned'; }
       else if (!isHybbSticker(code)) { msg.className = 'msg bad'; msg.textContent = 'Not our usual format. Compare it with the sticker.'; }
       else { msg.className = 'msg wait'; msg.textContent = 'Not scanned. Check it matches the sticker.'; }
@@ -4829,8 +4871,8 @@ function showUnits(itemId) {
   var word = { none: 'No sticker number', old: 'Old sticker', wrong: 'Wrong sticker number' };
   var html = '<div class="ulist">' + l.map(function (u, i) {
     var st = stickerState(u), q = unitAsked(u);
-    return '<div class="ucard' + (st ? ' fix' : '') + '"><div class="uh">' + (u.deviceId ? '<b class="au-id">' + esc(u.deviceId) + '</b>' : '<b class="uno">No sticker</b>') +
-      (st && u.deviceId ? '<span class="st over">' + word[st] + '</span>' : st ? '' : u.deviceId ? '<span class="st done">✓</span>' : '') + '</div>' +
+    return '<div class="ucard' + (st === 'old' || st === 'wrong' ? ' fix redc' : st ? ' fix' : '') + '"><div class="uh">' + (u.deviceId ? '<b class="au-id">' + esc(u.deviceId) + '</b>' : '<b class="uno">No sticker</b>') +
+      (st && u.deviceId ? '<span class="st redt">✕ ' + word[st] + '</span>' : st ? '' : u.deviceId ? '<span class="st done">✓</span>' : '') + '</div>' +
       '<div class="us">' + esc([itemId ? '' : u.name, u.brand, u.model, u.condition].filter(Boolean).join(' · ')) + '<br>' + esc(u.assetId) + '</div>' +
       (st ? '<div class="ub"><button type="button" class="btn sm" data-scan="' + i + '">📷 Scan sticker</button>' +
         (q ? '<span class="uq">Sticker ' + esc(String(q.status || 'requested').toLowerCase()) + '</span>' : '<button type="button" class="btn sm sec" data-req="' + i + '">Request label</button>') + '</div>' : '') + '</div>';
@@ -4856,7 +4898,9 @@ function showUnits(itemId) {
 function scanUnit(u, back) {
   if (!checkWho()) return;
   if (!camOK()) { typeUnit(u, back); return; }
+  SCAN_ITEM = u.itemId;
   openCamera('scan', 'Sticker of ' + (nameOf(ITEMS[u.itemId]) || u.name)).then(function (code) {
+    SCAN_ITEM = '';
     if (code === 'fallback' || code === 'type') { typeUnit(u, back); return; }
     if (code) gotUnit(u, code, back);
   });
@@ -4871,7 +4915,7 @@ function gotUnit(u, code, back) {
   var save = function () {
     toast('Saving…');
     callServer('unitLabel', { outlet: S.outlet, assetId: u.assetId, deviceId: code, by: S.name, mobile: S.mobile }).then(function (r) {
-      if (!r || !r.success) { ask('Sticker not saved', '<p>' + esc((r && r.message) || 'Unknown error') + '</p>', again).then(act); return; }
+      if (!r || !r.success) { askRed('STICKER NOT SAVED', '<p>' + esc((r && r.message) || 'Unknown error') + '</p>', again).then(act); return; }
       u.deviceId = r.deviceId;
       U.req = U.req.filter(function (q) { return q.assetId !== u.assetId || oldHere(code); });
       toast('✓ ' + r.deviceId + ' saved for ' + u.assetId);
@@ -4880,20 +4924,64 @@ function gotUnit(u, code, back) {
     }).catch(function () { ask('No internet', '<p>The sticker was not saved. Connect and try again.</p>', [{ t: 'Try again', v: 'use' }, { t: 'Cancel', v: '', cls: 'sec' }]).then(act); });
   };
   if (!validCode(code)) { toast('That is not a Device ID. Scan again.'); return; }
-  var w = wrongItem(code, u.itemId);
-  if (w) { ask('This sticker is for another item', '<p><span class="au-id">' + esc(code) + '</span></p><p>It is a <b>' + esc(w) + '</b> sticker. This unit is a <b>' + esc(u.name) + '</b>.</p>', again).then(act); return; }
-  if (unknownStart(code)) { ask('Check the letters', '<p><span class="au-id">' + esc(code) + '</span></p><p>No sticker starts with <b>' + esc(unknownStart(code)) + '</b>.</p>', again).then(act); return; }
-  if (oldHere(code)) { oldAlert(code, u.assetId && unitAsked(u)).then(act); return; }
-  if (!isHybbSticker(code)) { ask('This does not look like our sticker', '<p><span class="au-id">' + esc(code) + '</span></p><p>It may be the maker\'s barcode. This item\'s stickers start with <b>' + esc(newStart(u.itemId)) + '</b>.</p>', again).then(act); return; }
+  var bad = stickerFault(code, u.itemId);
+  if (bad) { askRed(bad.title, bad.html, again).then(act); return; }
+  if (oldHere(code)) { oldAlert(code, u.assetId && unitAsked(u), u.itemId).then(act); return; }
+  if (!isHybbSticker(code)) { askRed('NOT OUR STICKER', '<p><span class="au-id">' + esc(code) + '</span></p><p>It may be the maker\'s barcode. This item\'s stickers start with <b>' + esc(newStart(u.itemId)) + '</b>.</p>', again).then(act); return; }
   save();
 }
 
+/* ---------- something is wrong: red, with a buzz and a sound ---------- */
+
+function alarm() {
+  try { if (navigator.vibrate) navigator.vibrate([250, 90, 250]); } catch (e) {}
+  try {
+    var C = window.AudioContext || window.webkitAudioContext, c = alarm.ctx = alarm.ctx || new C();
+    if (c.state === 'suspended') c.resume();
+    [0, 0.22].forEach(function (t) {
+      var o = c.createOscillator(), g = c.createGain();
+      o.type = 'square'; o.frequency.value = 220; g.gain.value = 0.12;
+      o.connect(g); g.connect(c.destination); o.start(c.currentTime + t); o.stop(c.currentTime + t + 0.15);
+    });
+  } catch (e) {}
+}
+/* like ask(), with a red heading */
+function askRed(title, html, buttons) {
+  var p = ask(title, html, buttons);
+  $('dlg').classList.add('red');
+  alarm();
+  return p;
+}
+/* two lines to compare: what was scanned / what it should be */
+function versus(aLabel, a, bLabel, b) {
+  return '<div class="vs"><div class="no"><small>' + esc(aLabel) + '</small><b>✕ ' + esc(a) + '</b></div><div class="yes"><small>' + esc(bLabel) + '</small><b>' + esc(b) + '</b></div></div>';
+}
+function badCode(code) { return '<p class="badid">' + esc(code) + '</p>'; }
+
+/* what cannot be accepted for this item → {title, html} or null */
+function stickerFault(code, itemId) {
+  var it = ITEMS[itemId], w = wrongItem(code, itemId), un = unknownStart(code);
+  if (w) return { title: 'WRONG STICKER', html: badCode(code) + versus('This sticker is for', w, 'You selected', it.name) + '<p>Scan the sticker that is on this <b>' + esc(nameOf(it)) + '</b>.</p>' };
+  if (un) return { title: 'WRONG NUMBER', html: badCode(code) + '<p>No sticker starts with <b>' + esc(un) + '</b>. ' + (newStart(itemId) ? 'A ' + esc(nameOf(it)) + ' sticker starts with <b>' + newStart(itemId) + '</b>.' : 'They start with ' + Object.keys(NEW_ID).join(', ') + '.') + '</p>' };
+  return null;
+}
+
+/* example of the new sticker for this item; an old CH-… can be a 2 or a 4 door chiller */
+function newLook(code, itemId) {
+  var k = { DP: 'DPFR', VC: 'VCCL', MW: 'MCRW', GR: 'MXGR', IN: 'ISTV' }[idKey(code).slice(0, 2)];
+  var st = newStart(itemId) || k;
+  return st ? st + '1010' : 'CH2D1010 or CH4D1010';
+}
+
 /* one warning for every place where an old sticker can be scanned → 'again' | 'req' | 'use' | '' */
-function oldAlert(code, asked) {
-  if (navigator.vibrate) navigator.vibrate([120, 80, 120]);
-  return ask('⚠ This is an old sticker', '<p><span class="au-id">' + esc(code) + '</span></p><p>New stickers look like <b>MCRW1010</b>. Put the new sticker on this unit, remove the old one, and scan the new one.</p>',
+function oldAlert(code, asked, item) {
+  return askRed('OLD STICKER', badCode(code) + versus('You scanned', 'Old sticker', 'It must look like', newLook(code, item || scanItem())) + '<p>Put the <b>new</b> sticker on this unit, remove the old one, and scan the new one.</p>',
     [{ t: '📷 Scan the new sticker', v: 'again' }].concat(asked ? [] : [{ t: 'We have no new sticker. Request one', v: 'req', cls: 'sec' }]).concat([{ t: 'Use the old one for now', v: 'use', cls: 'sec' }]));
 }
+
+/* the item the camera is scanning for right now ('' = any) */
+var SCAN_ITEM = '';
+function scanItem() { return SCAN_ITEM || (G && G.itemId) || (A.f && A.f.itemId) || ''; }
 
 /* ---------- requests ---------- */
 
